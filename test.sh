@@ -120,7 +120,7 @@ struct ReorderCheck {
             let after = try store.library()
             precondition(after.map(\.id) == target, "Library readback order did not match reordered target")
             for i in 1..<after.count {
-                precondition(after[i].libraryIndex > after[i - 1].libraryIndex, "libraryIndex not strictly increasing")
+                precondition(after[i].libraryIndex < after[i - 1].libraryIndex, "libraryIndex not strictly decreasing (newest first)")
             }
         }
     }

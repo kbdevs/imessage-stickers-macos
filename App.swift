@@ -423,8 +423,8 @@ private final class AppModel: ObservableObject {
                 await MainActor.run {
                     self.lastBackup = result.backup
                     if let newRecord = result.record, self.hasLoadedLibrary {
-                        self.records.append(newRecord)
-                        self.savedOrderIDs.append(newRecord.id)
+                        self.records.insert(newRecord, at: 0)
+                        self.savedOrderIDs.insert(newRecord.id, at: 0)
                     }
                     if let syncErr = result.syncError {
                         if target == .create {

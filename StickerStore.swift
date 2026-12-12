@@ -326,7 +326,7 @@ struct StickerStore {
     }
 
     /// Updates `libraryIndex` values in Core Data so personal stickers match `orderedIDs`
-    /// in ascending `libraryIndex` order (matching Messages's Personal Stickers drawer).
+    /// in descending `libraryIndex` order (newest / highest index first).
     /// Minimizes CloudKit churn by modifying only moved stickers when fractional spacing allows,
     /// rebalancing to 1024-step increments only when spacing is too tight or duplicate.
     @discardableResult
@@ -340,8 +340,8 @@ struct StickerStore {
             request.predicate = NSPredicate(format: "type == 1")
             request.returnsObjectsAsFaults = false
             request.sortDescriptors = [
-                NSSortDescriptor(key: "libraryIndex", ascending: true),
-                NSSortDescriptor(key: "creationDate", ascending: true),
+                NSSortDescriptor(key: "libraryIndex", ascending: false),
+                NSSortDescriptor(key: "creationDate", ascending: false),
             ]
             let fetched = try context.fetch(request)
             var byID: [UUID: NSManagedObject] = [:]
@@ -351,28 +351,31 @@ struct StickerStore {
                 }
             }
 
-            // Build full target sequence: caller-ordered IDs followed by any newly synced IDs not in the list.
+            // Build full target sequence in display order (highest libraryIndex first),
+            // appending any newly synced IDs not in the caller's list.
             var seen = Set<UUID>()
-            var targetObjects: [(id: UUID, object: NSManagedObject, currentIndex: Double)] = []
+            var displayObjects: [(id: UUID, object: NSManagedObject, currentIndex: Double)] = []
             for id in orderedIDs {
                 if let obj = byID[id], seen.insert(id).inserted {
                     let current = obj.value(forKey: "libraryIndex") as? Double ?? 0
-                    targetObjects.append((id, obj, current))
+                    displayObjects.append((id, obj, current))
                 }
             }
             for obj in fetched {
                 if let id = obj.value(forKey: "identifier") as? UUID, seen.insert(id).inserted {
                     let current = obj.value(forKey: "libraryIndex") as? Double ?? 0
-                    targetObjects.append((id, obj, current))
+                    displayObjects.append((id, obj, current))
                 }
             }
 
-            guard !targetObjects.isEmpty else { return [:] }
+            guard !displayObjects.isEmpty else { return [:] }
 
-            let newIndices = Self.computeReorderedIndices(current: targetObjects.map(\.currentIndex))
+            // Compute strictly ascending indices on the reversed array so display index 0 gets the highest libraryIndex.
+            let ascendingObjects = Array(displayObjects.reversed())
+            let newIndices = Self.computeReorderedIndices(current: ascendingObjects.map(\.currentIndex))
             var result: [UUID: Double] = [:]
             var didChange = false
-            for (item, newIndex) in zip(targetObjects, newIndices) {
+            for (item, newIndex) in zip(ascendingObjects, newIndices) {
                 result[item.id] = newIndex
                 if item.currentIndex != newIndex {
                     item.object.setValue(newIndex, forKey: "libraryIndex")
@@ -519,8 +522,8 @@ struct StickerStore {
             request.returnsObjectsAsFaults = false
             request.relationshipKeyPathsForPrefetching = ["representations"]
             request.sortDescriptors = [
-                NSSortDescriptor(key: "libraryIndex", ascending: true),
-                NSSortDescriptor(key: "creationDate", ascending: true),
+                NSSortDescriptor(key: "libraryIndex", ascending: false),
+                NSSortDescriptor(key: "creationDate", ascending: false),
             ]
             return try context.fetch(request).compactMap { sticker in
                 guard let id = sticker.value(forKey: "identifier") as? UUID,
