@@ -1,75 +1,136 @@
-# Sticker Import for macOS
+<div align="center">
 
-A native SwiftUI app that adds any full image or custom transparent text sticker to Apple's **Personal Stickers**
-library. No subject extraction, forced white outline, or separate sticker-pack app.
+<img src="docs/assets/icon.png" alt="Sticker Import icon" width="112" height="112">
 
-![Sticker Import](screenshot.png)
+# Sticker Import
 
-## Use
+### Your images. Your stickers. Your library.
 
-1. Build with `./build.sh`.
-2. Open `Sticker Import.app` and grant Full Disk Access when prompted (drag the app icon from the floating prompt into System Settings → Full Disk Access).
-3. In **Import**, drop, paste (`⌘V`), or choose an image, then press **Add Sticker** (`↩`). Or switch to **Create** (`⌘2`) to type text, pick text/outline colors and style, and click **Add to Library** (`⌘↩`) to save a transparent sticker.
-4. Sticker Import automatically stops Messages and `stickersd`, creates a timestamped backup, writes the sticker, and restarts `stickersd` and Messages to trigger Apple's normal iCloud sync.
+A native macOS app for putting **full images and custom text** directly into
+Apple's Personal Stickers—without cutting out a subject or making a separate
+sticker-pack app.
 
-The app uses the compiled Apple `Stickers.momd` model and Core Data. A save
-creates persistent-history entries for `stickersd`'s existing CloudKit export;
-it does not bypass its XPC entitlement or call Apple's CloudKit API directly.
-**This is an unsupported private-store modification. Keep the automatic backup.
-Local insertion/deletion is tested on a copied store; delivery to another device
-through iCloud is not yet verified.**
+<img src="https://img.shields.io/badge/SwiftUI-native-34C759?style=flat-square&logo=swift&logoColor=white" alt="Native SwiftUI">
+<img src="https://img.shields.io/badge/macOS_15+-Apple_Silicon-8E8E93?style=flat-square&logo=apple&logoColor=white" alt="macOS 15+ on Apple Silicon">
+<img src="https://img.shields.io/badge/license-MIT-34C759?style=flat-square" alt="MIT license">
+<img src="https://img.shields.io/badge/build_from_source-0F0F0E?style=flat-square" alt="Build from source">
 
-Backups are timestamped in `~/Library/Application Support/StickerImport/Backups/` and can be revealed from the top-right folder icon. **Library** preloads on launch in Apple's `libraryIndex` order and supports drag-to-reorder (**Save Order**, `⌘S`) and removal with an explicit confirmation, automatic backup, and sync-history recording.
+**Drop an image. Type a phrase. Make it a sticker.**
 
-## Requirements
+</div>
 
-- Apple Silicon Mac with Xcode's Swift compiler.
-- Tested on macOS 27.0 (26A425), `Stickers-25A1`. Build target: macOS 15.
-- Full Disk Access for Sticker Import (System Settings → Privacy & Security).
-- App Sandbox is intentionally disabled to access the user's private sticker
-  store. The app makes no network requests itself.
+---
 
-## Files
+<img src="docs/assets/hero.png" alt="Sticker Import: image import, transparent text creation, and sticker library on macOS" width="100%">
 
-- `App.swift` — SwiftUI import/create/library interface.
-- `TextStickerRenderer.swift` — CoreText/CoreGraphics transparent text-and-outline PNG renderer.
-- `StickerStore.swift` — shared image encoding, Core Data engine, and SIP-safe `stickersd`/Messages sync restart.
-- `main.swift` — command-line fallback and isolated-test entry point.
-- `AppIcon.icns` — macOS app icon.
-- `build.sh` — deterministically compile (pulling [`kbdevs/permissions`](https://github.com/kbdevs/permissions) for the floating System Settings drag overlay) and sign `Sticker Import.app` with a stable, non-revoked signing identity so macOS Full Disk Access permissions persist across rebuilds.
-- `test.sh` — synthetic image and transparent text sticker insert/library-readback/remove/history/integrity test.
+## Make it yours
 
-The input's first frame becomes a proportional HEIC still (maximum 900 pixels)
-and PNG keyboard thumbnail (maximum 100 pixels). The original aspect ratio is
-preserved. Animated input becomes a still image; existing borders are retained.
+<table>
+  <tr>
+    <td width="33%"><b>Import the whole image</b><br><sub>Drop, paste, or choose an image. No mandatory subject selection. No forced white border.</sub></td>
+    <td width="33%"><b>Create text stickers</b><br><sub>Choose a font style, text color, transparent background, and optional outline.</sub></td>
+    <td width="33%"><b>Keep your library organized</b><br><sub>View your stickers, drag to reorder, or remove one with confirmation and a backup.</sub></td>
+  </tr>
+</table>
 
-## Test
+**Not another app-drawer sticker pack.** Sticker Import writes to the existing
+Personal Stickers library on your Mac, using Apple's Core Data model. You do not
+need to select a person, pet, or object first.
+
+## Get started
+
+**1 · Clone and build**
 
 ```sh
-./test.sh
+git clone https://github.com/kbdevs/imessage-stickers-macos.git
+cd imessage-stickers-macos
+./build.sh
+open "Sticker Import.app"
 ```
 
-The test never writes the live store. It copies it to a temporary directory,
-inserts a synthetic sticker, checks its two representations and insert history,
-removes it by UUID, checks deletion history and original counts, and verifies
-SQLite integrity. Temporary copies are deleted when the test finishes.
+**2 · Grant access once**
 
-For a command-line dry run or import:
+When prompted, drag Sticker Import into **System Settings → Privacy & Security →
+Full Disk Access**. This permission lets the app read and update your private
+Personal Stickers store. See [why it is needed](docs/architecture.md#permissions-and-process-lifecycle).
+
+**3 · Make your first sticker**
+
+- **Import** — drop or paste an image, then choose **Add Sticker**.
+- **Create** — type text, choose its style, then choose **Add to Library**.
+- **Library** — drag stickers into your preferred order, then choose **Save Order**.
+
+> [!IMPORTANT]
+> **Back up before experimenting.** This project modifies a private Apple data
+> store; it is not an Apple-supported public API. The app automatically creates a
+> timestamped backup before every write. Keep that backup.
+>
+> Tested on **macOS 27.0 (26A425)** with the `Stickers-25A1` model. Copied-store
+> tests cover image/text insertion, history, library ordering, deletion, and
+> SQLite integrity. **Delivery to another Apple device through iCloud is not
+> guaranteed and has not been independently verified.**
+>
+> For live writes, the app terminates Messages and `stickersd`, saves, then asks
+> `stickersd` to restart and relaunches Messages if it was open. Save your
+> Messages drafts first. [Read the full safety details](SECURITY.md).
+
+## A small, focused workflow
+
+| I want to… | Do this |
+| --- | --- |
+| Use a complete image | **Import** → drop/paste → **Add Sticker** |
+| Turn a phrase into a sticker | **Create** → type → customize → **Add to Library** |
+| Change sticker order | **Library** → drag → **Save Order** or `⌘S` |
+| Remove a sticker | **Library** → remove → confirm the backup |
+| Find the latest backup | Choose the folder icon after a write |
+| Use the terminal instead | [Command-line usage](docs/architecture.md#command-line) |
+
+<details>
+<summary><b>Keyboard shortcuts</b></summary>
+
+| Action | Shortcut |
+| --- | --- |
+| Open an image | `⌘O` |
+| Paste an image | `⌘V` |
+| Import / Create / Library | `⌘1` / `⌘2` / `⌘3` |
+| Refresh Library | `⌘R` |
+| Save sticker order | `⌘S` |
+| Add an imported image | `↩` |
+| Add a text sticker | `⌘↩` |
+| Clear an image selection | `Esc` |
+
+</details>
+
+## Safety, not mystery
+
+- **Automatic backups** live in `~/Library/Application Support/StickerImport/Backups/`.
+- **No direct CloudKit writes.** Saves use Apple's Core Data persistent history;
+  `stickersd` owns its normal sync machinery.
+- **No private iMessage database edits.** The target is the Personal Stickers
+  store, not your message history.
+- **Tests use a temporary copy** of the sticker store, never the live database.
+- **Source-built and inspectable.** There is no prebuilt download or silent
+  background installer.
+
+Read [Architecture & implementation](docs/architecture.md) for the storage
+schema, encoding pipeline, lifecycle behavior, and CLI.
+
+## Build & contribute
+
+Requires an **Apple Silicon Mac**, macOS 15 or newer, and Xcode's Swift compiler.
+The build uses the pinned, MIT-licensed [`kbdevs/permissions`](https://github.com/kbdevs/permissions)
+package for the Full Disk Access prompt and selects a stable signing identity
+when available so macOS permission survives rebuilds.
 
 ```sh
-xcrun swiftc -O StickerStore.swift main.swift -o sticker-import
-./sticker-import image.png
-./sticker-import image.png --apply
-./sticker-import --remove UUID
-./sticker-import --remove UUID --apply
+./test.sh     # isolated copied-store test; no live sticker changes
+./build.sh    # compile and sign the app
 ```
 
-## Implementation notes
+New here? Start with [Contributing](CONTRIBUTING.md). Please do not attach
+personal sticker databases or screenshots of private stickers to public issues.
 
-- `ManagedSticker`: personal `type = 1`, no effect, UUID external URI,
-  version 1, ascending 1024-step library index.
-- `ManagedRepresentation`: inline HEIC still plus PNG keyboard thumbnail.
-- `creationDate` is a Core Data reference-date numeric value in this model.
-- Deletion uses the model's cascade relationship, preserving history.
-- `research/` has read-only reverse-engineering helpers and the synthetic-image
-  generator. They are not required to run the app.
+## License
+
+[MIT](LICENSE) · Not affiliated with or endorsed by Apple.
+Apple, Messages, iCloud, macOS, and Personal Stickers are trademarks of Apple Inc.
