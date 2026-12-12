@@ -59,7 +59,7 @@ func runCLI() throws {
             return
         }
         try store.backup(to: backupURL)
-        let identifier = try store.add(representations)
+        let (identifier, _) = try store.add(representations)
         if testing {
             let records = try store.library()
             guard records.contains(where: { $0.id == identifier && $0.image != nil }) else {

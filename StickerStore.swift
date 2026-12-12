@@ -38,11 +38,19 @@ struct Representation {
     let uti: String
 }
 
-struct StickerRecord: Identifiable {
+struct StickerRecord: Identifiable, Equatable {
     let id: UUID
     let created: Double
+    let libraryIndex: Double
     let image: NSImage?
     let byteCount: Int
+
+    static func == (lhs: StickerRecord, rhs: StickerRecord) -> Bool {
+        lhs.id == rhs.id
+            && lhs.created == rhs.created
+            && lhs.libraryIndex == rhs.libraryIndex
+            && lhs.byteCount == rhs.byteCount
+    }
 }
 
 struct StickerImportResult {
@@ -236,14 +244,30 @@ struct StickerStore {
         guard !FileManager.default.fileExists(atPath: destination.path) else {
             throw StickerError("Refusing to overwrite backup: \(destination.path)")
         }
+        let escaped = destination.path.replacingOccurrences(of: "'", with: "''")
+        let flags: Int32 = needsWALQueryOnlyFallback()
+            ? (SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI)
+            : (SQLITE_OPEN_READONLY | SQLITE_OPEN_URI)
         var db: OpaquePointer?
-        guard sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
+        guard sqlite3_open_v2(database.path, &db, flags, nil) == SQLITE_OK else {
+            sqlite3_close(db)
             throw StickerError("Cannot open the database for a consistent backup.")
         }
+        var rc = sqlite3_exec(db, "VACUUM INTO '\(escaped)'", nil, nil, nil)
+        if rc == SQLITE_CANTOPEN && (flags & SQLITE_OPEN_READONLY) != 0 {
+            sqlite3_close(db)
+            db = nil
+            try? FileManager.default.removeItem(at: destination)
+            guard sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
+                sqlite3_close(db)
+                throw StickerError("Cannot open the database for a consistent backup.")
+            }
+            rc = sqlite3_exec(db, "VACUUM INTO '\(escaped)'", nil, nil, nil)
+        }
         defer { sqlite3_close(db) }
-        let escaped = destination.path.replacingOccurrences(of: "'", with: "''")
-        guard sqlite3_exec(db, "VACUUM INTO '\(escaped)'", nil, nil, nil) == SQLITE_OK else {
-            throw StickerError("Backup failed: \(String(cString: sqlite3_errmsg(db)))")
+        guard rc == SQLITE_OK else {
+            let message = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "SQLite error \(rc)"
+            throw StickerError("Backup failed: \(message)")
         }
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
     }
@@ -257,12 +281,13 @@ struct StickerStore {
         return destination
     }
 
-    func add(_ representations: [Representation]) throws -> UUID {
+    func add(_ representations: [Representation]) throws -> (id: UUID, libraryIndex: Double) {
         let store = try open(readOnly: false)
         let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
         context.persistentStoreCoordinator = store
         context.transactionAuthor = "sticker-import"
         let identifier = UUID()
+        var assignedIndex: Double = 1024
         try context.performAndWait {
             let request = NSFetchRequest<NSManagedObject>(entityName: "ManagedSticker")
             request.predicate = NSPredicate(format: "type == 1")
@@ -270,6 +295,7 @@ struct StickerStore {
             request.propertiesToFetch = ["libraryIndex"]
             request.sortDescriptors = [NSSortDescriptor(key: "libraryIndex", ascending: false)]
             let lastIndex = try context.fetch(request).first?.value(forKey: "libraryIndex") as? Double ?? 0
+            assignedIndex = lastIndex + 1024
             let sticker = NSManagedObject(entity: store.managedObjectModel.entitiesByName["ManagedSticker"]!, insertInto: context)
             sticker.setValue(identifier, forKey: "identifier")
             sticker.setValue("sticker:///user/identifier/\(identifier.uuidString)", forKey: "externalURI")
@@ -278,7 +304,7 @@ struct StickerStore {
             sticker.setValue(1, forKey: "version")
             sticker.setValue("", forKey: "name")
             sticker.setValue(Date().timeIntervalSinceReferenceDate, forKey: "creationDate")
-            sticker.setValue(lastIndex + 1024, forKey: "libraryIndex")
+            sticker.setValue(assignedIndex, forKey: "libraryIndex")
             sticker.setValue(representations.reduce(0) { $0 + $1.data.count }, forKey: "byteCount")
             for item in representations {
                 let rep = NSManagedObject(entity: store.managedObjectModel.entitiesByName["ManagedRepresentation"]!, insertInto: context)
@@ -296,7 +322,170 @@ struct StickerStore {
             }
             try context.save()
         }
-        return identifier
+        return (identifier, assignedIndex)
+    }
+
+    /// Updates `libraryIndex` values in Core Data so personal stickers match `orderedIDs`
+    /// in ascending `libraryIndex` order (matching Messages's Personal Stickers drawer).
+    /// Minimizes CloudKit churn by modifying only moved stickers when fractional spacing allows,
+    /// rebalancing to 1024-step increments only when spacing is too tight or duplicate.
+    @discardableResult
+    func reorder(orderedIDs: [UUID]) throws -> [UUID: Double] {
+        let store = try open(readOnly: false)
+        let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+        context.persistentStoreCoordinator = store
+        context.transactionAuthor = "sticker-import"
+        return try context.performAndWait {
+            let request = NSFetchRequest<NSManagedObject>(entityName: "ManagedSticker")
+            request.predicate = NSPredicate(format: "type == 1")
+            request.returnsObjectsAsFaults = false
+            request.sortDescriptors = [
+                NSSortDescriptor(key: "libraryIndex", ascending: true),
+                NSSortDescriptor(key: "creationDate", ascending: true),
+            ]
+            let fetched = try context.fetch(request)
+            var byID: [UUID: NSManagedObject] = [:]
+            for obj in fetched {
+                if let id = obj.value(forKey: "identifier") as? UUID {
+                    byID[id] = obj
+                }
+            }
+
+            // Build full target sequence: caller-ordered IDs followed by any newly synced IDs not in the list.
+            var seen = Set<UUID>()
+            var targetObjects: [(id: UUID, object: NSManagedObject, currentIndex: Double)] = []
+            for id in orderedIDs {
+                if let obj = byID[id], seen.insert(id).inserted {
+                    let current = obj.value(forKey: "libraryIndex") as? Double ?? 0
+                    targetObjects.append((id, obj, current))
+                }
+            }
+            for obj in fetched {
+                if let id = obj.value(forKey: "identifier") as? UUID, seen.insert(id).inserted {
+                    let current = obj.value(forKey: "libraryIndex") as? Double ?? 0
+                    targetObjects.append((id, obj, current))
+                }
+            }
+
+            guard !targetObjects.isEmpty else { return [:] }
+
+            let newIndices = Self.computeReorderedIndices(current: targetObjects.map(\.currentIndex))
+            var result: [UUID: Double] = [:]
+            var didChange = false
+            for (item, newIndex) in zip(targetObjects, newIndices) {
+                result[item.id] = newIndex
+                if item.currentIndex != newIndex {
+                    item.object.setValue(newIndex, forKey: "libraryIndex")
+                    didChange = true
+                }
+            }
+            if didChange {
+                try context.save()
+            }
+            return result
+        }
+    }
+
+    /// Computes strictly increasing `libraryIndex` values for a desired sequence, keeping the
+    /// longest already-increasing subsequence untouched whenever gap spacing (>= 2.0) permits.
+    static func computeReorderedIndices(current: [Double]) -> [Double] {
+        let n = current.count
+        guard n > 0 else { return [] }
+        if n == 1 { return [current[0] > 0 ? current[0] : 1024.0] }
+
+        // Check if already strictly increasing.
+        var alreadySorted = true
+        for i in 1..<n where current[i] <= current[i - 1] {
+            alreadySorted = false
+            break
+        }
+        if alreadySorted { return current }
+
+        // Find longest strictly increasing subsequence (anchors that stay untouched).
+        var dp = [Int](repeating: 1, count: n)
+        var prev = [Int](repeating: -1, count: n)
+        var bestEnd = 0
+        for i in 0..<n {
+            for j in 0..<i where current[j] < current[i] && dp[j] + 1 > dp[i] {
+                dp[i] = dp[j] + 1
+                prev[i] = j
+            }
+            if dp[i] > dp[bestEnd] {
+                bestEnd = i
+            }
+        }
+        var isAnchor = [Bool](repeating: false, count: n)
+        var cursor = bestEnd
+        while cursor != -1 {
+            isAnchor[cursor] = true
+            cursor = prev[cursor]
+        }
+
+        // Fill non-anchor gaps between anchors using midpoint spacing; fall back to clean 1024-step rebalance if tight.
+        var assigned = current
+        var i = 0
+        var needsRebalance = false
+        while i < n {
+            if isAnchor[i] {
+                i += 1
+                continue
+            }
+            var j = i
+            while j < n && !isAnchor[j] { j += 1 }
+            let count = j - i
+            let leftVal: Double? = (i > 0) ? assigned[i - 1] : nil
+            let rightVal: Double? = (j < n) ? assigned[j] : nil
+
+            if let l = leftVal, let r = rightVal {
+                let gap = r - l
+                let step = gap / Double(count + 1)
+                if step < 1.0 {
+                    needsRebalance = true
+                    break
+                }
+                for k in 0..<count {
+                    let candidate = floor(l + step * Double(k + 1))
+                    if candidate <= (k == 0 ? l : assigned[i + k - 1]) || candidate >= r {
+                        needsRebalance = true
+                        break
+                    }
+                    assigned[i + k] = candidate
+                }
+            } else if let r = rightVal {
+                // Moving items before the first anchor.
+                let needed = Double(count) * 1024.0
+                if r > needed {
+                    for k in 0..<count {
+                        assigned[i + k] = r - Double(count - k) * 1024.0
+                    }
+                } else if r >= Double(count + 1) * 2.0 {
+                    let step = r / Double(count + 1)
+                    for k in 0..<count {
+                        assigned[i + k] = floor(step * Double(k + 1))
+                    }
+                } else {
+                    needsRebalance = true
+                }
+            } else if let l = leftVal {
+                // Moving items after the last anchor.
+                for k in 0..<count {
+                    assigned[i + k] = l + Double(k + 1) * 1024.0
+                }
+            } else {
+                needsRebalance = true
+            }
+            if needsRebalance { break }
+            i = j
+        }
+
+        if needsRebalance {
+            return (0..<n).map { Double($0 + 1) * 1024.0 }
+        }
+        // Final monotonicity safety check.
+        for idx in 1..<n where assigned[idx] <= assigned[idx - 1] {
+            return (0..<n).map { Double($0 + 1) * 1024.0 }
+        }
+        return assigned
     }
 
     func remove(_ identifier: UUID, apply: Bool) throws -> Int {
@@ -329,7 +518,10 @@ struct StickerStore {
             request.predicate = NSPredicate(format: "type == 1")
             request.returnsObjectsAsFaults = false
             request.relationshipKeyPathsForPrefetching = ["representations"]
-            request.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            request.sortDescriptors = [
+                NSSortDescriptor(key: "libraryIndex", ascending: true),
+                NSSortDescriptor(key: "creationDate", ascending: true),
+            ]
             return try context.fetch(request).compactMap { sticker in
                 guard let id = sticker.value(forKey: "identifier") as? UUID,
                       let representations = sticker.value(forKey: "representations") as? Set<NSManagedObject>,
@@ -339,10 +531,26 @@ struct StickerStore {
                       let data = still.value(forKey: "data") as? Data else { return nil }
                 return StickerRecord(id: id,
                                      created: sticker.value(forKey: "creationDate") as? Double ?? 0,
-                                     image: NSImage(data: data),
+                                     libraryIndex: sticker.value(forKey: "libraryIndex") as? Double ?? 0,
+                                     image: Self.decodeLibraryThumbnail(from: data),
                                      byteCount: sticker.value(forKey: "byteCount") as? Int ?? 0)
             }
         }
+    }
+
+    private static func decodeLibraryThumbnail(from data: Data, maxPixelSize: Int = 360) -> NSImage? {
+        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+        }
+        return NSImage(data: data)
     }
 
     func prepareForLiveWrite() -> SyncSession {

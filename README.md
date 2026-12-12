@@ -1,7 +1,7 @@
 # Sticker Import for macOS
 
-A native SwiftUI app that adds any full image to Apple's **Personal Stickers**
-library. No subject extraction, white outline, or separate sticker-pack app.
+A native SwiftUI app that adds any full image or custom transparent text sticker to Apple's **Personal Stickers**
+library. No subject extraction, forced white outline, or separate sticker-pack app.
 
 ![Sticker Import](screenshot.png)
 
@@ -9,7 +9,7 @@ library. No subject extraction, white outline, or separate sticker-pack app.
 
 1. Build with `./build.sh`.
 2. Open `Sticker Import.app` and grant Full Disk Access when prompted (drag the app icon from the floating prompt into System Settings → Full Disk Access).
-3. Drop, paste (`⌘V`), or choose an image, then press **Add Sticker** (`↩`).
+3. In **Import**, drop, paste (`⌘V`), or choose an image, then press **Add Sticker** (`↩`). Or switch to **Create** (`⌘2`) to type text, pick text/outline colors and style, and click **Add to Library** (`⌘↩`) to save a transparent sticker.
 4. Sticker Import automatically stops Messages and `stickersd`, creates a timestamped backup, writes the sticker, and restarts `stickersd` and Messages to trigger Apple's normal iCloud sync.
 
 The app uses the compiled Apple `Stickers.momd` model and Core Data. A save
@@ -19,10 +19,7 @@ it does not bypass its XPC entitlement or call Apple's CloudKit API directly.
 Local insertion/deletion is tested on a copied store; delivery to another device
 through iCloud is not yet verified.**
 
-Backups are timestamped in `~/Library/Application Support/StickerImport/Backups/`.
-The result dialog includes the sticker UUID and a **Show Backup in Finder**
-button. **Library** is loaded only on demand and supports removal with an
-explicit confirmation, a new backup, and sync-history recording.
+Backups are timestamped in `~/Library/Application Support/StickerImport/Backups/` and can be revealed from the top-right folder icon. **Library** preloads on launch in Apple's `libraryIndex` order and supports drag-to-reorder (**Save Order**, `⌘S`) and removal with an explicit confirmation, automatic backup, and sync-history recording.
 
 ## Requirements
 
@@ -34,12 +31,13 @@ explicit confirmation, a new backup, and sync-history recording.
 
 ## Files
 
-- `App.swift` — SwiftUI import/library interface and floating Full Disk Access setup helper.
+- `App.swift` — SwiftUI import/create/library interface.
+- `TextStickerRenderer.swift` — CoreText/CoreGraphics transparent text-and-outline PNG renderer.
 - `StickerStore.swift` — shared image encoding, Core Data engine, and SIP-safe `stickersd`/Messages sync restart.
 - `main.swift` — command-line fallback and isolated-test entry point.
 - `AppIcon.icns` — macOS app icon.
-- `build.sh` — deterministically compile and sign `Sticker Import.app` with a stable signing identity so macOS Full Disk Access permissions persist across rebuilds.
-- `test.sh` — synthetic image, copied store, insert/library-readback/remove/history/integrity test.
+- `build.sh` — deterministically compile (pulling [`kbdevs/permissions`](https://github.com/kbdevs/permissions) for the floating System Settings drag overlay) and sign `Sticker Import.app` with a stable, non-revoked signing identity so macOS Full Disk Access permissions persist across rebuilds.
+- `test.sh` — synthetic image and transparent text sticker insert/library-readback/remove/history/integrity test.
 
 The input's first frame becomes a proportional HEIC still (maximum 900 pixels)
 and PNG keyboard thumbnail (maximum 100 pixels). The original aspect ratio is

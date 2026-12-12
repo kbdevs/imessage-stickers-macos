@@ -1,5 +1,6 @@
 # Reproducible local build products
 Sticker Import.app/
+.build/
 sticker-import
 .DS_Store
 

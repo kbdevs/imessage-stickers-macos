@@ -42,14 +42,16 @@ struct StickerImportApp: App {
                     .keyboardShortcut("o", modifiers: .command)
             }
             CommandGroup(after: .pasteboard) {
-                Button("Paste Image") { model.pasteImageFromClipboard() }
+                Button("Paste") { model.handlePasteCommand() }
                     .keyboardShortcut("v", modifiers: .command)
             }
             CommandMenu("View") {
-                Button("Import") { model.selectTab(.create) }
+                Button("Import") { model.selectTab(.importImage) }
                     .keyboardShortcut("1", modifiers: .command)
-                Button("Library") { model.selectTab(.library) }
+                Button("Create") { model.selectTab(.create) }
                     .keyboardShortcut("2", modifiers: .command)
+                Button("Library") { model.selectTab(.library) }
+                    .keyboardShortcut("3", modifiers: .command)
                 Divider()
                 Button("Refresh Library") { model.loadLibrary() }
                     .keyboardShortcut("r", modifiers: .command)
@@ -58,7 +60,7 @@ struct StickerImportApp: App {
     }
 }
 
-private enum Tab: Hashable { case create, library }
+private enum Tab: Hashable { case importImage, create, library }
 
 private struct SelectedImage: Equatable {
     let label: String
@@ -83,27 +85,18 @@ private struct SelectedImage: Equatable {
     }
 }
 
-private struct StatusNotice: Equatable {
-    enum Tone { case success, warning, error }
-    let tone: Tone
-    let text: String
-    let backupURL: URL?
-    let showLibraryLink: Bool
-}
+private enum SaveButtonState: Equatable {
+    case idle
+    case loading(String)
+    case added
 
-private enum FullDiskAccessSettings {
-    static let privacyURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
-
-    @MainActor
-    static func open() {
-        NSWorkspace.shared.open(privacyURL)
-    }
-
-    @MainActor
-    static func revealAppInFinder() {
-        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+    var isLoading: Bool {
+        if case .loading = self { return true }
+        return false
     }
 }
+
+private enum SaveTarget { case importImage, create }
 
 // MARK: - App State
 
@@ -111,25 +104,65 @@ private enum FullDiskAccessSettings {
 private final class AppModel: ObservableObject {
     let store = StickerStore.live()
 
-    @Published var tab: Tab = .create
+    @Published var tab: Tab = .importImage
     @Published var selection: SelectedImage?
-    @Published var busyLabel: String?
-    @Published var notice: StatusNotice?
+    @Published var textDraft = TextStickerSpec(
+        text: "",
+        fontStyle: .sans,
+        textColor: RGBAColor(hex: 0xFFFFFF),
+        outlineColor: RGBAColor(hex: 0x0A0A0A),
+        outlineScale: 0.08
+    ) {
+        didSet {
+            if oldValue != textDraft {
+                refreshTextPreview()
+                if createButtonState == .added {
+                    createButtonState = .idle
+                    createResetTask?.cancel()
+                }
+                inlineWarning = nil
+            }
+        }
+    }
+    @Published var lastOutlineColor = RGBAColor(hex: 0x0A0A0A)
+    @Published var renderedTextPreview: RenderedTextSticker?
+    @Published var renderedGhostPreview: RenderedTextSticker?
+    @Published var importButtonState: SaveButtonState = .idle
+    @Published var createButtonState: SaveButtonState = .idle
+    @Published var reorderButtonState: SaveButtonState = .idle
+    @Published var isLoadingLibrary = false
+    @Published var removingStickerID: UUID?
+    @Published var inlineWarning: String?
     @Published var errorAlert: String?
     @Published var records: [StickerRecord] = []
+    @Published var savedOrderIDs: [UUID] = []
     @Published var hasLoadedLibrary = false
     @Published var removal: StickerRecord?
     @Published var lastBackup: URL?
     @Published var accessStatus: StickerAccessStatus = .granted
 
-    var isBusy: Bool { busyLabel != nil }
+    var isMutatingStore: Bool {
+        importButtonState.isLoading
+            || createButtonState.isLoading
+            || reorderButtonState.isLoading
+            || removingStickerID != nil
+    }
+    var hasUnsavedOrder: Bool {
+        hasLoadedLibrary && records.map(\.id) != savedOrderIDs
+    }
+    var hasCreateText: Bool {
+        !textDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
-    private let accessPanel = FullDiskAccessPanelController()
     private var hasPromptedOnLaunch = false
     private var pendingLibraryReload = false
     private var activeObserver: NSObjectProtocol?
+    private var importResetTask: Task<Void, Never>?
+    private var createResetTask: Task<Void, Never>?
+    private var reorderResetTask: Task<Void, Never>?
 
     init() {
+        refreshTextPreview()
         activeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -138,6 +171,18 @@ private final class AppModel: ObservableObject {
             Task { @MainActor in
                 self?.refreshAccess(autoReloadIfGranted: true)
             }
+        }
+    }
+
+    func refreshTextPreview() {
+        if hasCreateText {
+            renderedTextPreview = TextStickerRenderer.render(textDraft)
+            renderedGhostPreview = nil
+        } else {
+            renderedTextPreview = nil
+            var specimen = textDraft
+            specimen.text = "Bearish"
+            renderedGhostPreview = TextStickerRenderer.render(specimen, maxPixelDimension: 720)
         }
     }
 
@@ -150,7 +195,9 @@ private final class AppModel: ObservableObject {
     func handleLaunch() {
         Task { @MainActor in
             self.refreshAccess(autoReloadIfGranted: false)
-            if self.accessStatus == .needsFullDiskAccess && !self.hasPromptedOnLaunch {
+            if self.accessStatus == .granted {
+                self.preloadLibrary()
+            } else if self.accessStatus == .needsFullDiskAccess && !self.hasPromptedOnLaunch {
                 self.hasPromptedOnLaunch = true
                 self.requestFullDiskAccess()
             }
@@ -159,7 +206,8 @@ private final class AppModel: ObservableObject {
 
     func selectTab(_ newTab: Tab) {
         tab = newTab
-        if newTab == .library && !hasLoadedLibrary && !isBusy {
+        inlineWarning = nil
+        if newTab == .library && !hasLoadedLibrary && !isLoadingLibrary && !isMutatingStore {
             loadLibrary()
         }
     }
@@ -169,11 +217,11 @@ private final class AppModel: ObservableObject {
         let current = store.checkAccess()
         accessStatus = current
         if current == .granted {
-            if previous != .granted || pendingLibraryReload {
-                let shouldReload = pendingLibraryReload || tab == .library
+            if previous != .granted || pendingLibraryReload || !hasLoadedLibrary {
+                let shouldReload = pendingLibraryReload || tab == .library || !hasLoadedLibrary
                 pendingLibraryReload = false
-                if autoReloadIfGranted && shouldReload && !isBusy {
-                    loadLibrary()
+                if autoReloadIfGranted && shouldReload && !isLoadingLibrary && !isMutatingStore {
+                    preloadLibrary()
                 }
             }
         }
@@ -183,16 +231,17 @@ private final class AppModel: ObservableObject {
         if reloadLibraryWhenGranted {
             pendingLibraryReload = true
         }
-        FullDiskAccessSettings.open()
-        accessPanel.present(store: store) { [weak self] in
-            guard let self else { return }
-            self.accessStatus = .granted
-            NSApp.activate(ignoringOtherApps: true)
-            if self.pendingLibraryReload || self.tab == .library {
+        let store = self.store
+        PermissionAssistant.shared.present(
+            .fullDiskAccess,
+            check: { store.checkAccess() == .granted },
+            onGranted: { [weak self] in
+                guard let self else { return }
+                self.accessStatus = .granted
                 self.pendingLibraryReload = false
-                self.loadLibrary()
+                self.preloadLibrary()
             }
-        }
+        )
     }
 
     func pickImage() {
@@ -205,13 +254,35 @@ private final class AppModel: ObservableObject {
 
     func setSelectedURL(_ url: URL) {
         guard let image = NSImage(contentsOf: url) else {
-            notice = StatusNotice(tone: .error, text: "Couldn't read \(url.lastPathComponent).", backupURL: nil, showLibraryLink: false)
+            inlineWarning = "Couldn't read \(url.lastPathComponent)."
             return
         }
         let size = StickerStore.imagePixelSize(at: url)
+        importResetTask?.cancel()
+        importButtonState = .idle
+        inlineWarning = nil
         selection = SelectedImage(label: url.lastPathComponent, image: image, pixelSize: size, sourceURL: url, rawData: nil)
-        notice = nil
-        tab = .create
+        tab = .importImage
+    }
+
+    func setDroppedImage(data: Data, image: NSImage) {
+        let size = StickerStore.imagePixelSize(data: data)
+        importResetTask?.cancel()
+        importButtonState = .idle
+        inlineWarning = nil
+        selection = SelectedImage(label: "Dropped image", image: image, pixelSize: size, sourceURL: nil, rawData: data)
+        tab = .importImage
+    }
+
+    func handlePasteCommand() {
+        if NSApp.keyWindow?.firstResponder is NSTextView {
+            let pb = NSPasteboard.general
+            if pb.string(forType: .string) != nil {
+                NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+                return
+            }
+        }
+        pasteImageFromClipboard()
     }
 
     func pasteImageFromClipboard() {
@@ -223,56 +294,106 @@ private final class AppModel: ObservableObject {
             return
         }
         if let png = pb.data(forType: .png), let image = NSImage(data: png) {
+            importResetTask?.cancel()
+            importButtonState = .idle
+            inlineWarning = nil
             selection = SelectedImage(label: "Pasted image", image: image,
                                       pixelSize: StickerStore.imagePixelSize(data: png),
                                       sourceURL: nil, rawData: png)
-            notice = nil
-            tab = .create
+            tab = .importImage
             return
         }
         if let tiff = pb.data(forType: .tiff), let image = NSImage(data: tiff) {
+            importResetTask?.cancel()
+            importButtonState = .idle
+            inlineWarning = nil
             selection = SelectedImage(label: "Pasted image", image: image,
                                       pixelSize: StickerStore.imagePixelSize(data: tiff),
                                       sourceURL: nil, rawData: tiff)
-            notice = nil
-            tab = .create
+            tab = .importImage
         }
     }
 
     func clearSelection() {
+        importResetTask?.cancel()
+        importButtonState = .idle
+        inlineWarning = nil
         selection = nil
     }
 
     func importSelection() {
-        guard let selected = selection else { return }
+        guard !isMutatingStore, let selected = selection else { return }
+        let sourceURL = selected.sourceURL
+        let rawData = selected.rawData
+        let fallbackImage = selected.image
+        performImport(
+            target: .importImage,
+            prepareRepresentations: { store in
+                if let url = sourceURL {
+                    return try store.prepare(url)
+                } else if let data = rawData {
+                    return try store.prepare(imageData: data)
+                } else {
+                    throw StickerError("No image selected.")
+                }
+            },
+            fallbackImage: fallbackImage
+        )
+    }
+
+    func importCreatedSticker() {
+        guard !isMutatingStore, hasCreateText else { return }
+        guard let rendered = renderedTextPreview ?? TextStickerRenderer.render(textDraft) else {
+            inlineWarning = "Couldn't render sticker text."
+            return
+        }
+        let pngData = rendered.pngData
+        let fallbackImage = rendered.nsImage
+        performImport(
+            target: .create,
+            prepareRepresentations: { store in
+                try store.prepare(imageData: pngData)
+            },
+            fallbackImage: fallbackImage
+        )
+    }
+
+    private func setButtonState(_ state: SaveButtonState, for target: SaveTarget) {
+        switch target {
+        case .importImage: importButtonState = state
+        case .create: createButtonState = state
+        }
+    }
+
+    private func performImport(
+        target: SaveTarget,
+        prepareRepresentations: @escaping @Sendable (StickerStore) throws -> [Representation],
+        fallbackImage: NSImage
+    ) {
         refreshAccess()
         if accessStatus == .needsFullDiskAccess {
             requestFullDiskAccess()
             return
         }
 
-        notice = nil
-        busyLabel = "Encoding image…"
+        inlineWarning = nil
+        switch target {
+        case .importImage: importResetTask?.cancel()
+        case .create: createResetTask?.cancel()
+        }
+        setButtonState(.loading("Encoding…"), for: target)
+
         let store = self.store
         Task.detached {
             do {
-                let representations: [Representation]
-                if let url = selected.sourceURL {
-                    representations = try store.prepare(url)
-                } else if let data = selected.rawData {
-                    representations = try store.prepare(imageData: data)
-                } else {
-                    throw StickerError("No image selected.")
-                }
+                let representations = try prepareRepresentations(store)
 
-                await MainActor.run { self.busyLabel = "Closing Messages & stickersd…" }
+                await MainActor.run { self.setButtonState(.loading("Saving…"), for: target) }
                 let session = store.prepareForLiveWrite()
-
-                await MainActor.run { self.busyLabel = "Backing up & saving…" }
                 let backup = try store.makeBackup()
-                let id = try store.add(representations)
+                let added = try store.add(representations)
 
-                await MainActor.run { self.busyLabel = "Restarting Messages for sync…" }
+                await MainActor.run { self.setButtonState(.loading("Syncing…"), for: target) }
                 var restartedMessages = false
                 var syncError: String?
                 do {
@@ -284,14 +405,15 @@ private final class AppModel: ObservableObject {
 
                 let stillData = representations.first(where: { $0.role == "com.apple.stickers.role.still" })?.data
                 let record = StickerRecord(
-                    id: id,
+                    id: added.id,
                     created: Date().timeIntervalSinceReferenceDate,
-                    image: stillData.flatMap { NSImage(data: $0) } ?? selected.image,
+                    libraryIndex: added.libraryIndex,
+                    image: stillData.flatMap { NSImage(data: $0) } ?? fallbackImage,
                     byteCount: representations.reduce(0) { $0 + $1.data.count }
                 )
 
                 let result = StickerImportResult(
-                    identifier: id,
+                    identifier: added.id,
                     backup: backup,
                     record: record,
                     restartedMessages: restartedMessages,
@@ -299,23 +421,68 @@ private final class AppModel: ObservableObject {
                 )
 
                 await MainActor.run {
-                    self.busyLabel = nil
                     self.lastBackup = result.backup
-                    self.selection = nil
                     if let newRecord = result.record, self.hasLoadedLibrary {
-                        self.records.insert(newRecord, at: 0)
+                        self.records.append(newRecord)
+                        self.savedOrderIDs.append(newRecord.id)
                     }
                     if let syncErr = result.syncError {
-                        self.notice = StatusNotice(tone: .warning, text: syncErr, backupURL: result.backup, showLibraryLink: true)
+                        if target == .create {
+                            self.errorAlert = syncErr
+                        } else {
+                            self.inlineWarning = syncErr
+                        }
                     } else {
-                        let syncText = result.restartedMessages
-                            ? "Added · Messages & stickersd restarted for sync"
-                            : "Added · stickersd restarted for sync"
-                        self.notice = StatusNotice(tone: .success, text: syncText, backupURL: result.backup, showLibraryLink: true)
+                        self.inlineWarning = nil
+                    }
+                    self.setButtonState(.added, for: target)
+
+                    switch target {
+                    case .importImage:
+                        self.importResetTask = Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.6))
+                            guard !Task.isCancelled else { return }
+                            if self.importButtonState == .added {
+                                self.importButtonState = .idle
+                                self.selection = nil
+                            }
+                        }
+                    case .create:
+                        self.createResetTask = Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(2.0))
+                            guard !Task.isCancelled else { return }
+                            if self.createButtonState == .added {
+                                self.createButtonState = .idle
+                            }
+                        }
                     }
                 }
             } catch {
-                await self.handleError(error)
+                await MainActor.run {
+                    self.setButtonState(.idle, for: target)
+                    self.handleError(error)
+                }
+            }
+        }
+    }
+
+    func preloadLibrary() {
+        guard accessStatus == .granted, !isLoadingLibrary, !isMutatingStore else { return }
+        isLoadingLibrary = true
+        let store = self.store
+        Task.detached {
+            do {
+                let loaded = try store.library()
+                await MainActor.run {
+                    self.isLoadingLibrary = false
+                    self.records = loaded
+                    self.savedOrderIDs = loaded.map(\.id)
+                    self.hasLoadedLibrary = true
+                }
+            } catch {
+                await MainActor.run {
+                    self.isLoadingLibrary = false
+                }
             }
         }
     }
@@ -327,73 +494,149 @@ private final class AppModel: ObservableObject {
             requestFullDiskAccess(reloadLibraryWhenGranted: true)
             return
         }
-        busyLabel = "Reading library…"
+        guard !isLoadingLibrary else { return }
+        isLoadingLibrary = true
         let store = self.store
         Task.detached {
             do {
                 let loaded = try store.library()
                 await MainActor.run {
-                    self.busyLabel = nil
+                    self.isLoadingLibrary = false
                     self.records = loaded
+                    self.savedOrderIDs = loaded.map(\.id)
+                    self.reorderResetTask?.cancel()
+                    self.reorderButtonState = .idle
                     self.hasLoadedLibrary = true
                 }
             } catch {
-                await self.handleError(error)
+                await MainActor.run {
+                    self.isLoadingLibrary = false
+                    self.handleError(error)
+                }
             }
         }
     }
 
-    func remove(_ record: StickerRecord) {
+    func markOrderEdited() {
+        if reorderButtonState == .added {
+            reorderResetTask?.cancel()
+            reorderButtonState = .idle
+        }
+    }
+
+    func revertOrder() {
+        let position = Dictionary(uniqueKeysWithValues: savedOrderIDs.enumerated().map { ($0.element, $0.offset) })
+        withAnimation(.snappy(duration: 0.22)) {
+            records.sort { (position[$0.id] ?? Int.max) < (position[$1.id] ?? Int.max) }
+        }
+        reorderResetTask?.cancel()
+        reorderButtonState = .idle
+    }
+
+    func saveOrder() {
+        guard !isMutatingStore, hasUnsavedOrder else { return }
         refreshAccess()
         if accessStatus == .needsFullDiskAccess {
             requestFullDiskAccess()
             return
         }
-        notice = nil
-        busyLabel = "Closing Messages & stickersd…"
+
+        let orderedIDs = records.map(\.id)
+        reorderResetTask?.cancel()
+        reorderButtonState = .loading("Saving…")
         let store = self.store
         Task.detached {
             do {
-                _ = try store.remove(record.id, apply: false)
                 let session = store.prepareForLiveWrite()
-
-                await MainActor.run { self.busyLabel = "Backing up & removing…" }
                 let backup = try store.makeBackup()
-                _ = try store.remove(record.id, apply: true)
+                let updatedIndices = try store.reorder(orderedIDs: orderedIDs)
 
-                await MainActor.run { self.busyLabel = "Restarting Messages for sync…" }
-                var restartedMessages = false
+                await MainActor.run { self.reorderButtonState = .loading("Syncing…") }
                 var syncError: String?
                 do {
-                    let outcome = try store.requestSync(relaunchMessages: session.messagesWasRunning)
-                    restartedMessages = outcome.restartedMessages
+                    _ = try store.requestSync(relaunchMessages: session.messagesWasRunning)
                 } catch {
                     syncError = error.localizedDescription
                 }
 
                 let finalSyncError = syncError
-                let finalRestartedMessages = restartedMessages
                 await MainActor.run {
-                    self.busyLabel = nil
                     self.lastBackup = backup
-                    self.records.removeAll { $0.id == record.id }
+                    self.records = self.records.map { record in
+                        StickerRecord(
+                            id: record.id,
+                            created: record.created,
+                            libraryIndex: updatedIndices[record.id] ?? record.libraryIndex,
+                            image: record.image,
+                            byteCount: record.byteCount
+                        )
+                    }
+                    self.savedOrderIDs = self.records.map(\.id)
+                    self.reorderButtonState = .added
                     if let syncErr = finalSyncError {
-                        self.notice = StatusNotice(tone: .warning, text: syncErr, backupURL: backup, showLibraryLink: false)
-                    } else {
-                        let syncText = finalRestartedMessages
-                            ? "Removed · Messages & stickersd restarted for sync"
-                            : "Removed · stickersd restarted for sync"
-                        self.notice = StatusNotice(tone: .success, text: syncText, backupURL: backup, showLibraryLink: false)
+                        self.errorAlert = syncErr
+                    }
+                    self.reorderResetTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        guard !Task.isCancelled else { return }
+                        if self.reorderButtonState == .added {
+                            self.reorderButtonState = .idle
+                        }
                     }
                 }
             } catch {
-                await self.handleError(error)
+                await MainActor.run {
+                    self.reorderButtonState = .idle
+                    self.handleError(error)
+                }
+            }
+        }
+    }
+
+    func remove(_ record: StickerRecord) {
+        guard !isMutatingStore else { return }
+        refreshAccess()
+        if accessStatus == .needsFullDiskAccess {
+            requestFullDiskAccess()
+            return
+        }
+        inlineWarning = nil
+        removingStickerID = record.id
+        let store = self.store
+        Task.detached {
+            do {
+                _ = try store.remove(record.id, apply: false)
+                let session = store.prepareForLiveWrite()
+                let backup = try store.makeBackup()
+                _ = try store.remove(record.id, apply: true)
+
+                var syncError: String?
+                do {
+                    _ = try store.requestSync(relaunchMessages: session.messagesWasRunning)
+                } catch {
+                    syncError = error.localizedDescription
+                }
+
+                let finalSyncError = syncError
+                await MainActor.run {
+                    self.removingStickerID = nil
+                    self.lastBackup = backup
+                    self.records.removeAll { $0.id == record.id }
+                    self.savedOrderIDs.removeAll { $0 == record.id }
+                    if let syncErr = finalSyncError {
+                        self.errorAlert = syncErr
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.removingStickerID = nil
+                    self.handleError(error)
+                }
             }
         }
     }
 
     private func handleError(_ error: Error) {
-        busyLabel = nil
         if let stickerError = error as? StickerError, stickerError.needsFullDiskAccess {
             accessStatus = .needsFullDiskAccess
             requestFullDiskAccess(reloadLibraryWhenGranted: tab == .library)
@@ -427,474 +670,21 @@ private struct WindowChromeConfigurator: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
-// MARK: - Floating Full Disk Access Overlay
-
-private final class FloatingAccessPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-}
-
-@MainActor
-private final class FullDiskAccessOverlayState: ObservableObject {
-    @Published var granted = false
-    @Published var isDragging = false
-    @Published var isHoveringDragWell = false
-    @Published var dragDirectionHint = "Drag into Full Disk Access"
-}
-
-@MainActor
-private final class FullDiskAccessPanelController: NSObject, NSWindowDelegate {
-    private var panel: FloatingAccessPanel?
-    private let state = FullDiskAccessOverlayState()
-    private var pollTimer: Timer?
-    private var repositionTasks: [DispatchWorkItem] = []
-    private var userMovedPanel = false
-    private var isAutoPositioning = false
-    private var store: StickerStore?
-    private var onGranted: (() -> Void)?
-
-    private let panelSize = NSSize(width: 324, height: 374)
-
-    func present(store: StickerStore, onGranted: @escaping () -> Void) {
-        self.store = store
-        self.onGranted = onGranted
-        self.state.granted = false
-        self.state.isDragging = false
-        self.userMovedPanel = false
-
-        let panel = ensurePanel()
-        positionInitial(panel)
-        panel.orderFrontRegardless()
-
-        schedulePositionNearSystemSettings()
-        startPolling()
-    }
-
-    func dismiss() {
-        stopPolling()
-        cancelRepositions()
-        panel?.orderOut(nil)
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        stopPolling()
-        cancelRepositions()
-    }
-
-    func windowDidMove(_ notification: Notification) {
-        if !isAutoPositioning {
-            userMovedPanel = true
-        }
-    }
-
-    private func ensurePanel() -> FloatingAccessPanel {
-        if let existing = panel {
-            return existing
-        }
-        let panel = FloatingAccessPanel(
-            contentRect: NSRect(origin: .zero, size: panelSize),
-            styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.delegate = self
-        panel.isFloatingPanel = true
-        panel.level = .floating
-        panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
-        panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
-        panel.standardWindowButton(.zoomButton)?.isHidden = true
-        panel.isMovableByWindowBackground = true
-        panel.isReleasedWhenClosed = false
-        panel.isOpaque = false
-        panel.backgroundColor = Theme.windowNSColor
-        panel.animationBehavior = .utilityWindow
-
-        let rootView = FullDiskAccessOverlayView(
-            state: state,
-            onOpenSettings: { [weak self] in
-                FullDiskAccessSettings.open()
-                self?.userMovedPanel = false
-                self?.schedulePositionNearSystemSettings()
-            },
-            onRevealInFinder: {
-                FullDiskAccessSettings.revealAppInFinder()
-            },
-            onDragFinished: { [weak self] in
-                self?.checkNow()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    self?.checkNow()
-                }
-            }
-        )
-        .preferredColorScheme(.dark)
-
-        let hosting = NSHostingView(rootView: rootView)
-        hosting.frame = NSRect(origin: .zero, size: panelSize)
-        panel.contentView = hosting
-        panel.setContentSize(panelSize)
-
-        self.panel = panel
-        return panel
-    }
-
-    private func startPolling() {
-        stopPolling()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.checkNow()
-            }
-        }
-    }
-
-    private func stopPolling() {
-        pollTimer?.invalidate()
-        pollTimer = nil
-    }
-
-    private func checkNow() {
-        guard let store, !state.granted else { return }
-        if store.checkAccess() == .granted {
-            state.granted = true
-            stopPolling()
-            let callback = onGranted
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
-                self?.dismiss()
-                callback?()
-            }
-        }
-    }
-
-    private func cancelRepositions() {
-        repositionTasks.forEach { $0.cancel() }
-        repositionTasks.removeAll()
-    }
-
-    private func positionInitial(_ panel: NSPanel) {
-        if let settingsFrame = Self.systemSettingsAppKitFrame() {
-            place(panel, relativeTo: settingsFrame, animated: false)
-            return
-        }
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
-        let visible = screen.visibleFrame
-        let origin = NSPoint(
-            x: visible.maxX - panel.frame.width - 36,
-            y: visible.maxY - panel.frame.height - 64
-        )
-        setOrigin(panel, origin, animated: false)
-    }
-
-    private func schedulePositionNearSystemSettings() {
-        cancelRepositions()
-        for delay in [0.35, 0.9, 1.6] {
-            let item = DispatchWorkItem { [weak self] in
-                guard let self, let panel = self.panel, panel.isVisible, !self.userMovedPanel else { return }
-                if let settingsFrame = Self.systemSettingsAppKitFrame() {
-                    self.place(panel, relativeTo: settingsFrame, animated: true)
-                }
-            }
-            repositionTasks.append(item)
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
-        }
-    }
-
-    private func place(_ panel: NSPanel, relativeTo settingsFrame: NSRect, animated: Bool) {
-        let screen = NSScreen.screens.first(where: { $0.frame.intersects(settingsFrame) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        guard let visible = screen?.visibleFrame else { return }
-
-        let size = panel.frame.size
-        let gap: CGFloat = 14
-        let topAlignedY = max(visible.minY + 16, min(settingsFrame.maxY - size.height - 18, visible.maxY - size.height - 16))
-
-        let originX: CGFloat
-        let hint: String
-        if settingsFrame.maxX + gap + size.width <= visible.maxX - 8 {
-            originX = settingsFrame.maxX + gap
-            hint = "← Drag into Full Disk Access"
-        } else if settingsFrame.minX - gap - size.width >= visible.minX + 8 {
-            originX = settingsFrame.minX - gap - size.width
-            hint = "Drag into Full Disk Access →"
-        } else {
-            originX = max(visible.minX + 16, settingsFrame.minX + 18)
-            hint = "Drag right into Full Disk Access →"
-        }
-
-        DispatchQueue.main.async { [weak self] in
-            self?.state.dragDirectionHint = hint
-        }
-        setOrigin(panel, NSPoint(x: originX, y: topAlignedY), animated: animated)
-    }
-
-    private func setOrigin(_ panel: NSPanel, _ origin: NSPoint, animated: Bool) {
-        isAutoPositioning = true
-        let targetFrame = NSRect(origin: origin, size: panel.frame.size)
-        panel.setFrame(targetFrame, display: true, animate: animated)
-        isAutoPositioning = false
-    }
-
-    private static func systemSettingsAppKitFrame() -> NSRect? {
-        guard let primaryHeight = NSScreen.screens.first?.frame.height,
-              let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
-        else { return nil }
-
-        for info in infoList {
-            guard let owner = info[kCGWindowOwnerName as String] as? String,
-                  owner == "System Settings" || owner == "System Preferences",
-                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
-                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-                  let cgRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-                  cgRect.width >= 380, cgRect.height >= 300
-            else { continue }
-
-            return NSRect(
-                x: cgRect.origin.x,
-                y: primaryHeight - cgRect.origin.y - cgRect.height,
-                width: cgRect.width,
-                height: cgRect.height
-            )
-        }
-        return nil
-    }
-}
-
-private enum AppIconHelper {
-    static func iconImage(size: CGFloat) -> NSImage {
-        if let icnsURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
-           let icns = NSImage(contentsOf: icnsURL) {
-            icns.isTemplate = false
-            icns.size = NSSize(width: size, height: size)
-            return icns
-        }
-        if let appIcon = NSApp.applicationIconImage, appIcon.isValid {
-            let copy = appIcon.copy() as? NSImage ?? appIcon
-            copy.size = NSSize(width: size, height: size)
-            return copy
-        }
-        return NSImage(size: NSSize(width: size, height: size))
-    }
-}
-
-private struct DraggableAppBundleSurface: NSViewRepresentable {
-    @ObservedObject var state: FullDiskAccessOverlayState
-    let onDragFinished: () -> Void
-
-    func makeNSView(context: Context) -> DraggableAppNSView {
-        let view = DraggableAppNSView()
-        view.onHoverChange = { [weak state] hovering in
-            Task { @MainActor in state?.isHoveringDragWell = hovering }
-        }
-        view.onDragStateChange = { [weak state] dragging in
-            Task { @MainActor in state?.isDragging = dragging }
-        }
-        view.onDragFinished = onDragFinished
-        return view
-    }
-
-    func updateNSView(_ nsView: DraggableAppNSView, context: Context) {
-        nsView.onDragFinished = onDragFinished
-    }
-}
-
-private final class DraggableAppNSView: NSView, NSDraggingSource {
-    var onHoverChange: ((Bool) -> Void)?
-    var onDragStateChange: ((Bool) -> Void)?
-    var onDragFinished: (() -> Void)?
-
-    private var mouseDownPoint: NSPoint?
-    private var didStartDrag = false
-    private var trackingArea: NSTrackingArea?
-
-    override var mouseDownCanMoveWindow: Bool { false }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingArea {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        onHoverChange?(true)
-        NSCursor.openHand.set()
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        onHoverChange?(false)
-        NSCursor.arrow.set()
-    }
-
-    override func cursorUpdate(with event: NSEvent) {
-        NSCursor.openHand.set()
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        mouseDownPoint = convert(event.locationInWindow, from: nil)
-        didStartDrag = false
-        NSCursor.closedHand.set()
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        mouseDownPoint = nil
-        didStartDrag = false
-        NSCursor.openHand.set()
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard !didStartDrag, let start = mouseDownPoint else { return }
-        let current = convert(event.locationInWindow, from: nil)
-        if hypot(current.x - start.x, current.y - start.y) < 3 { return }
-
-        didStartDrag = true
-        let appURL = Bundle.main.bundleURL as NSURL
-        let item = NSDraggingItem(pasteboardWriter: appURL)
-        let iconSize: CGFloat = 72
-        let dragIcon = AppIconHelper.iconImage(size: iconSize)
-        let frame = NSRect(x: current.x - iconSize / 2,
-                           y: current.y - iconSize / 2,
-                           width: iconSize,
-                           height: iconSize)
-        item.setDraggingFrame(frame, contents: dragIcon)
-        onDragStateChange?(true)
-        beginDraggingSession(with: [item], event: event, source: self)
-    }
-
-    func draggingSession(_ session: NSDraggingSession,
-                         sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        [.copy, .link, .generic]
-    }
-
-    func draggingSession(_ session: NSDraggingSession,
-                         endedAt screenPoint: NSPoint,
-                         operation: NSDragOperation) {
-        didStartDrag = false
-        mouseDownPoint = nil
-        onDragStateChange?(false)
-        NSCursor.arrow.set()
-        Task { @MainActor [weak self] in
-            self?.onDragFinished?()
-        }
-    }
-}
-
-private struct FullDiskAccessOverlayView: View {
-    @ObservedObject var state: FullDiskAccessOverlayState
-    let onOpenSettings: () -> Void
-    let onRevealInFinder: () -> Void
-    let onDragFinished: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(state.granted ? "Full Disk Access granted" : "Full Disk Access")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(state.granted ? Theme.accent : Theme.textPrimary)
-                Text("Required to read and update Apple's Personal Stickers store.")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Theme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.top, 20)
-
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(state.isHoveringDragWell || state.isDragging ? Theme.bgElevated : Theme.bgSurface)
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-                    .foregroundStyle(state.isHoveringDragWell || state.isDragging
-                                     ? Theme.borderStrong
-                                     : Theme.borderHover)
-
-                VStack(spacing: 8) {
-                    Image(nsImage: AppIconHelper.iconImage(size: 64))
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: 64, height: 64)
-                        .scaleEffect(state.isHoveringDragWell && !state.isDragging ? 1.04 : 1.0)
-                        .opacity(state.isDragging ? 0.32 : 1.0)
-                        .animation(.easeOut(duration: 0.14), value: state.isHoveringDragWell)
-                        .animation(.easeOut(duration: 0.12), value: state.isDragging)
-
-                    Text("Sticker Import.app")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Theme.textPrimary)
-
-                    Text(state.isDragging ? "Drop onto Full Disk Access list" : state.dragDirectionHint)
-                        .font(.system(size: 12))
-                        .foregroundStyle(state.isDragging ? Theme.accent : Theme.textSecondary)
-                }
-                .padding(.vertical, 14)
-                .allowsHitTesting(false)
-
-                DraggableAppBundleSurface(state: state, onDragFinished: onDragFinished)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            .frame(height: 146)
-
-            VStack(alignment: .leading, spacing: 8) {
-                stepRow("1", "Drag **Sticker Import** into the Full Disk Access list.")
-                stepRow("2", "Enable the toggle and choose **Quit & Reopen** if prompted.")
-            }
-
-            Spacer(minLength: 0)
-
-            Rectangle()
-                .fill(Theme.borderSubtle)
-                .frame(height: 1)
-
-            HStack(spacing: 8) {
-                Text(state.granted ? "Ready" : "Waiting for access…")
-                    .font(.system(size: 12))
-                    .foregroundStyle(state.granted ? Theme.accent : Theme.textTertiary)
-                Spacer()
-                QuietButton("Finder", style: .secondary, compact: true, action: onRevealInFinder)
-                QuietButton("Open Settings", style: .primary, compact: true, action: onOpenSettings)
-            }
-        }
-        .padding(.horizontal, 18)
-        .padding(.bottom, 16)
-        .frame(width: 324, height: 374)
-        .background(Theme.bgBase)
-    }
-
-    private func stepRow(_ number: String, _ text: LocalizedStringKey) -> some View {
-        HStack(alignment: .top, spacing: 9) {
-            Text(number)
-                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundStyle(Theme.textSecondary)
-                .frame(width: 18, height: 18)
-                .background(Theme.bgElevated, in: Circle())
-                .overlay(Circle().stroke(Theme.borderSubtle, lineWidth: 1))
-                .padding(.top, 1)
-            Text(text)
-                .font(.system(size: 12.5))
-                .foregroundStyle(Theme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-}
-
 // MARK: - Main Window
 
 private struct ContentView: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var permissions = PermissionAssistant.shared
     @State private var isDropTargeted = false
+    @State private var isDropCanvasHovered = false
+    @State private var previewLightBackdrop = false
+    @State private var draggingStickerID: UUID?
+    @FocusState private var isCreateTextFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             topBar
+                .zIndex(1)
             if model.accessStatus == .needsFullDiskAccess {
                 permissionStrip
             }
@@ -902,22 +692,25 @@ private struct ContentView: View {
 
             Group {
                 switch model.tab {
-                case .create: importWorkspace
+                case .importImage: importWorkspace
+                case .create: createWorkspace
                 case .library: libraryWorkspace
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if model.isBusy || model.notice != nil {
-                Rectangle().fill(Theme.borderSubtle).frame(height: 1)
-                statusFooter
-            }
         }
         .background(Theme.bgBase)
         .background(WindowChromeConfigurator())
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: 640, minHeight: 480)
         .onAppear { model.handleLaunch() }
+        .onChange(of: model.tab) { _, newTab in
+            if newTab == .create {
+                DispatchQueue.main.async {
+                    isCreateTextFocused = true
+                }
+            }
+        }
         .alert("Sticker Import", isPresented: Binding(
             get: { model.errorAlert != nil },
             set: { if !$0 { model.errorAlert = nil } }
@@ -938,19 +731,67 @@ private struct ContentView: View {
         } message: {
             Text("A backup will be saved first, then Messages and stickersd will restart to sync.")
         }
-        .disabled(model.isBusy)
     }
 
     // MARK: Top Bar
 
     private var topBar: some View {
         ZStack {
-            // Mathematically centered tab switcher
+            HStack(spacing: 0) {
+                Text("Sticker Import")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .padding(.leading, 94)
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    if model.tab == .library {
+                        if model.hasUnsavedOrder || model.reorderButtonState != .idle {
+                            if model.hasUnsavedOrder && !model.reorderButtonState.isLoading {
+                                IconToolbarButton(systemName: "arrow.uturn.backward", help: "Revert order") {
+                                    model.revertOrder()
+                                }
+                            }
+                            ActionSaveButton(
+                                idleTitle: "Save Order",
+                                addedTitle: "Saved",
+                                state: model.reorderButtonState,
+                                isEnabled: model.hasUnsavedOrder && !model.isMutatingStore,
+                                compact: true
+                            ) {
+                                model.saveOrder()
+                            }
+                            .keyboardShortcut("s", modifiers: .command)
+                        } else {
+                            IconToolbarButton(
+                                systemName: "arrow.clockwise",
+                                help: "Refresh library (⌘R)",
+                                isSpinning: model.isLoadingLibrary
+                            ) {
+                                model.loadLibrary()
+                            }
+                            .disabled(model.isLoadingLibrary)
+                        }
+                    }
+                    if let backup = model.lastBackup {
+                        IconToolbarButton(systemName: "folder", help: "Show last backup in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([backup])
+                        }
+                    }
+                }
+                .padding(.trailing, 24)
+            }
+
+            // Mathematically centered tab switcher (above the chrome row for full hit-testing)
             HStack(spacing: 2) {
-                tabButton("Import", count: nil, isSelected: model.tab == .create) {
+                NavTabButton("Import", count: nil, isSelected: model.tab == .importImage) {
+                    model.selectTab(.importImage)
+                }
+                NavTabButton("Create", count: nil, isSelected: model.tab == .create) {
                     model.selectTab(.create)
                 }
-                tabButton(
+                NavTabButton(
                     "Library",
                     count: model.hasLoadedLibrary ? model.records.count : nil,
                     isSelected: model.tab == .library
@@ -964,76 +805,34 @@ private struct ContentView: View {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .stroke(Theme.borderSubtle, lineWidth: 1)
             )
-
-            HStack(spacing: 0) {
-                Text("Sticker Import")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .padding(.leading, 94)
-
-                Spacer()
-
-                HStack(spacing: 6) {
-                    if model.tab == .library {
-                        IconToolbarButton(systemName: "arrow.clockwise", help: "Refresh library (⌘R)") {
-                            model.loadLibrary()
-                        }
-                    }
-                    if let backup = model.lastBackup {
-                        IconToolbarButton(systemName: "folder", help: "Show last backup in Finder") {
-                            NSWorkspace.shared.activateFileViewerSelecting([backup])
-                        }
-                    }
-                }
-                .padding(.trailing, 16)
-            }
         }
         .frame(height: 52)
-        .background(Theme.bgBase)
-    }
-
-    private func tabButton(_ title: String, count: Int?, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(isSelected ? Theme.textPrimary : Theme.textSecondary)
-                if let count {
-                    Text("\(count)")
-                        .font(.system(size: 11.5, weight: .regular).monospacedDigit())
-                        .foregroundStyle(isSelected ? Theme.textSecondary : Theme.textTertiary)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isSelected ? Theme.bgElevated : Color.clear)
-            )
-        }
-        .buttonStyle(.plain)
+        .background(Theme.bgBase, ignoresSafeAreaEdges: [])
     }
 
     // MARK: Permission Strip
 
     private var permissionStrip: some View {
-        VStack(spacing: 0) {
+        let awaitingSettings = permissions.activePane == .fullDiskAccess
+        return VStack(spacing: 0) {
             Rectangle().fill(Theme.borderSubtle).frame(height: 1)
             HStack(spacing: 10) {
                 Image(systemName: "lock.fill")
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.warning)
-                Text("Full Disk Access is required to read and update Personal Stickers.")
+                Text(awaitingSettings
+                     ? "Drag Sticker Import into Full Disk Access in System Settings."
+                     : "Full Disk Access is required to read and update Personal Stickers.")
                     .font(.system(size: 12.5))
                     .foregroundStyle(Theme.textSecondary)
                 Spacer()
-                QuietButton("Grant Access", style: .primary, compact: true) {
+                QuietButton(awaitingSettings ? "Open Settings" : "Grant Access", style: .primary, compact: true) {
                     model.requestFullDiskAccess(reloadLibraryWhenGranted: model.tab == .library)
                 }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 9)
-            .background(Theme.bgSurface)
+            .background(Theme.bgSurface, ignoresSafeAreaEdges: [])
         }
     }
 
@@ -1042,7 +841,9 @@ private struct ContentView: View {
     private var importWorkspace: some View {
         VStack(spacing: 16) {
             dropCanvas
-            actionBar
+            if model.selection != nil || model.inlineWarning != nil {
+                actionBar
+            }
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1051,7 +852,7 @@ private struct ContentView: View {
     private var dropCanvas: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(isDropTargeted ? Theme.bgElevated : Theme.bgSurface)
+                .fill(dropCanvasBackground)
 
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(
@@ -1060,11 +861,7 @@ private struct ContentView: View {
                         dash: model.selection == nil ? [6, 5] : []
                     )
                 )
-                .foregroundStyle(
-                    isDropTargeted
-                        ? Theme.accent.opacity(0.85)
-                        : (model.selection == nil ? Theme.borderHover : Theme.borderSubtle)
-                )
+                .foregroundStyle(dropCanvasBorder)
 
             if let selected = model.selection {
                 ZStack(alignment: .topTrailing) {
@@ -1081,36 +878,67 @@ private struct ContentView: View {
                     .padding(12)
                 }
             } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 20, weight: .light))
-                        .foregroundStyle(isDropTargeted ? Theme.accent : Theme.textTertiary)
-                        .frame(width: 40, height: 40)
-                        .background(Theme.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(isDropTargeted ? Theme.accent.opacity(0.6) : Theme.borderSubtle, lineWidth: 1)
-                        )
-                        .padding(.bottom, 4)
+                Button {
+                    model.pickImage()
+                } label: {
+                    VStack(spacing: 8) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 20, weight: .light))
+                            .foregroundStyle(isDropTargeted ? Theme.accent : (isDropCanvasHovered ? Theme.textPrimary : Theme.textTertiary))
+                            .frame(width: 40, height: 40)
+                            .background(Theme.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(isDropTargeted ? Theme.accent.opacity(0.6) : (isDropCanvasHovered ? Theme.borderHover : Theme.borderSubtle), lineWidth: 1)
+                            )
+                            .padding(.bottom, 4)
 
-                    Text(isDropTargeted ? "Release to load image" : "Drop an image")
-                        .font(.system(size: 14.5, weight: .medium))
-                        .foregroundStyle(Theme.textPrimary)
+                        Text(isDropTargeted ? "Release to load image" : "Drop an image")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(Theme.textPrimary)
 
-                    Text("Paste with ⌘V or click to browse")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Theme.textSecondary)
+                        Text("Paste with ⌘V or click to browse")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isMutatingStore)
+                .onHover { hovering in
+                    isDropCanvasHovered = hovering
+                    if hovering {
+                        NSCursor.pointingHand.set()
+                    } else {
+                        NSCursor.arrow.set()
+                    }
+                }
+                .onDisappear {
+                    if isDropCanvasHovered {
+                        isDropCanvasHovered = false
+                        NSCursor.arrow.set()
+                    }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .onTapGesture {
-            if model.selection == nil { model.pickImage() }
-        }
+        .animation(.easeOut(duration: 0.12), value: isDropCanvasHovered)
         .onDrop(of: [.fileURL, .image], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers)
         }
+    }
+
+    private var dropCanvasBackground: Color {
+        if isDropTargeted { return Theme.bgElevated }
+        if model.selection == nil && isDropCanvasHovered { return Theme.bgElevated.opacity(0.75) }
+        return Theme.bgSurface
+    }
+
+    private var dropCanvasBorder: Color {
+        if isDropTargeted { return Theme.accent.opacity(0.85) }
+        if model.selection == nil { return isDropCanvasHovered ? Theme.borderStrong : Theme.borderHover }
+        return Theme.borderSubtle
     }
 
     private var actionBar: some View {
@@ -1122,26 +950,39 @@ private struct ContentView: View {
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text(selected.outputSummary)
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(Theme.textSecondary)
+                    if let warning = model.inlineWarning {
+                        Text(warning)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.warning)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        Text(selected.outputSummary)
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                    }
                 }
                 Spacer()
                 QuietButton("Replace", style: .secondary) {
                     model.pickImage()
                 }
-                QuietButton("Add Sticker", style: .primary) {
+                .disabled(model.isMutatingStore)
+                ActionSaveButton(
+                    idleTitle: "Add Sticker",
+                    addedTitle: "Added",
+                    state: model.importButtonState,
+                    isEnabled: !model.isMutatingStore
+                ) {
                     model.importSelection()
                 }
                 .keyboardShortcut(.return, modifiers: [])
-            } else {
-                Text("Full image · Automatic backup · Restarts Messages to sync")
+            } else if let warning = model.inlineWarning {
+                Text(warning)
                     .font(.system(size: 12.5))
-                    .foregroundStyle(Theme.textTertiary)
+                    .foregroundStyle(Theme.warning)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Spacer()
-                QuietButton("Choose Image…", style: .secondary) {
-                    model.pickImage()
-                }
             }
         }
         .frame(minHeight: 36)
@@ -1159,16 +1000,294 @@ private struct ContentView: View {
         if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
             provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
                 guard let data, let image = NSImage(data: data) else { return }
-                let size = StickerStore.imagePixelSize(data: data)
                 Task { @MainActor in
-                    model.selection = SelectedImage(label: "Dropped image", image: image,
-                                                    pixelSize: size, sourceURL: nil, rawData: data)
-                    model.notice = nil
+                    model.setDroppedImage(data: data, image: image)
                 }
             }
             return true
         }
         return false
+    }
+
+    // MARK: Create Workspace
+
+    private static let textColorPresets: [(String, RGBAColor)] = [
+        ("White", RGBAColor(hex: 0xFFFFFF)),
+        ("Black", RGBAColor(hex: 0x0A0A0A)),
+        ("Red", RGBAColor(hex: 0xEF4444)),
+        ("Green", RGBAColor(hex: 0x22C55E)),
+        ("Amber", RGBAColor(hex: 0xF59E0B)),
+        ("Blue", RGBAColor(hex: 0x3B82F6)),
+        ("Purple", RGBAColor(hex: 0xA855F7)),
+        ("Pink", RGBAColor(hex: 0xEC4899)),
+    ]
+
+    private static let outlineColorPresets: [(String, RGBAColor)] = [
+        ("Black", RGBAColor(hex: 0x0A0A0A)),
+        ("White", RGBAColor(hex: 0xFFFFFF)),
+        ("Red", RGBAColor(hex: 0xEF4444)),
+        ("Green", RGBAColor(hex: 0x22C55E)),
+        ("Amber", RGBAColor(hex: 0xF59E0B)),
+        ("Blue", RGBAColor(hex: 0x3B82F6)),
+        ("Purple", RGBAColor(hex: 0xA855F7)),
+    ]
+
+    private var textColorBinding: Binding<Color> {
+        Binding(
+            get: { Color(nsColor: model.textDraft.textColor.nsColor) },
+            set: { newColor in
+                model.textDraft.textColor = RGBAColor(nsColor: NSColor(newColor))
+            }
+        )
+    }
+
+    private var outlineColorBinding: Binding<Color> {
+        Binding(
+            get: {
+                let rgba = model.textDraft.outlineColor ?? model.lastOutlineColor
+                return Color(nsColor: rgba.nsColor)
+            },
+            set: { newColor in
+                let rgba = RGBAColor(nsColor: NSColor(newColor))
+                model.lastOutlineColor = rgba
+                model.textDraft.outlineColor = rgba
+                if model.textDraft.outlineScale <= 0.001 {
+                    model.textDraft.outlineScale = 0.08
+                }
+            }
+        )
+    }
+
+    private var createWorkspace: some View {
+        VStack(spacing: 14) {
+            createPreviewCanvas
+            createControlPanel
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var createPreviewCanvas: some View {
+        ZStack(alignment: .topTrailing) {
+            TransparencyCheckerboard(lightMode: previewLightBackdrop)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            if let rendered = model.renderedTextPreview {
+                Image(nsImage: rendered.nsImage)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(32)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let ghost = model.renderedGhostPreview {
+                Image(nsImage: ghost.nsImage)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(32)
+                    .opacity(0.28)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            Button {
+                previewLightBackdrop.toggle()
+            } label: {
+                Image(systemName: previewLightBackdrop ? "moon" : "sun.max")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(previewLightBackdrop ? Color(nsColor: NSColor(calibratedWhite: 0.14, alpha: 1)) : Theme.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(previewLightBackdrop ? Color.white.opacity(0.55) : Theme.bgBase.opacity(0.72))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(previewLightBackdrop ? Color.black.opacity(0.12) : Theme.borderSubtle, lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help(previewLightBackdrop ? "Preview on dark transparency grid" : "Preview on light transparency grid")
+            .accessibilityLabel(previewLightBackdrop ? "Preview on dark transparency grid" : "Preview on light transparency grid")
+            .padding(12)
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Theme.borderSubtle, lineWidth: 1)
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onTapGesture {
+            isCreateTextFocused = true
+        }
+    }
+
+    private var createControlPanel: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 10) {
+                HStack(spacing: 8) {
+                    TextField("Bearish", text: $model.textDraft.text, axis: .vertical)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .textFieldStyle(.plain)
+                        .lineLimit(1...3)
+                        .focused($isCreateTextFocused)
+
+                    if !model.textDraft.text.isEmpty {
+                        Button {
+                            model.textDraft.text = ""
+                            isCreateTextFocused = true
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Theme.textTertiary)
+                                .frame(width: 20, height: 20)
+                                .background(Theme.bgElevated, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Clear text")
+                        .accessibilityLabel("Clear text")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 34)
+                .padding(.vertical, 2)
+                .background(Theme.bgBase, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(isCreateTextFocused ? Theme.borderHover : Theme.borderSubtle, lineWidth: 1)
+                )
+
+                ActionSaveButton(
+                    idleTitle: "Add to Library",
+                    addedTitle: "Added",
+                    state: model.createButtonState,
+                    isEnabled: model.hasCreateText && !model.isMutatingStore
+                ) {
+                    model.importCreatedSticker()
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Rectangle().fill(Theme.borderSubtle).frame(height: 1)
+
+            VStack(spacing: 9) {
+                HStack(spacing: 10) {
+                    Text("Text")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 48, alignment: .leading)
+
+                    HStack(spacing: 6) {
+                        ForEach(Self.textColorPresets, id: \.0) { name, swatch in
+                            ColorSwatchButton(
+                                color: swatch,
+                                label: name,
+                                isSelected: model.textDraft.textColor.isClose(to: swatch)
+                            ) {
+                                model.textDraft.textColor = swatch
+                            }
+                        }
+
+                        Rectangle()
+                            .fill(Theme.borderSubtle)
+                            .frame(width: 1, height: 14)
+                            .padding(.horizontal, 2)
+
+                        ColorPicker("", selection: textColorBinding, supportsOpacity: false)
+                            .labelsHidden()
+                            .help("Custom text color")
+                    }
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 2) {
+                        ForEach(TextStickerFontStyle.allCases) { style in
+                            let selected = model.textDraft.fontStyle == style
+                            Button {
+                                model.textDraft.fontStyle = style
+                            } label: {
+                                Text(style.rawValue)
+                                    .font(.system(size: 11.5, weight: selected ? .medium : .regular))
+                                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .fill(selected ? Theme.bgElevated : Color.clear)
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(2)
+                    .background(Theme.bgBase, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(Theme.borderSubtle, lineWidth: 1)
+                    )
+                }
+
+                HStack(spacing: 10) {
+                    Text("Outline")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 48, alignment: .leading)
+
+                    HStack(spacing: 6) {
+                        NoOutlineSwatchButton(isSelected: model.textDraft.outlineColor == nil) {
+                            model.textDraft.outlineColor = nil
+                        }
+
+                        ForEach(Self.outlineColorPresets, id: \.0) { name, swatch in
+                            ColorSwatchButton(
+                                color: swatch,
+                                label: "\(name) outline",
+                                isSelected: model.textDraft.outlineColor?.isClose(to: swatch) == true
+                            ) {
+                                model.lastOutlineColor = swatch
+                                model.textDraft.outlineColor = swatch
+                                if model.textDraft.outlineScale <= 0.001 {
+                                    model.textDraft.outlineScale = 0.08
+                                }
+                            }
+                        }
+
+                        Rectangle()
+                            .fill(Theme.borderSubtle)
+                            .frame(width: 1, height: 14)
+                            .padding(.horizontal, 2)
+
+                        ColorPicker("", selection: outlineColorBinding, supportsOpacity: false)
+                            .labelsHidden()
+                            .help("Custom outline color")
+                    }
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 8) {
+                        Text("Outline width")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(model.textDraft.outlineColor == nil ? Theme.textTertiary : Theme.textSecondary)
+
+                        QuietSlider(
+                            value: $model.textDraft.outlineScale,
+                            range: 0.03...0.16,
+                            enabled: model.textDraft.outlineColor != nil
+                        )
+                        .frame(width: 104)
+                    }
+                    .opacity(model.textDraft.outlineColor == nil ? 0.45 : 1.0)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+        .background(Theme.bgSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Theme.borderSubtle, lineWidth: 1)
+        )
     }
 
     // MARK: Library Workspace
@@ -1177,19 +1296,26 @@ private struct ContentView: View {
         Group {
             if model.records.isEmpty {
                 VStack(spacing: 10) {
-                    Text(model.hasLoadedLibrary ? "No Personal Stickers" : "Personal Stickers")
-                        .font(.system(size: 14.5, weight: .medium))
-                        .foregroundStyle(Theme.textPrimary)
-                    Text(model.hasLoadedLibrary
-                         ? "Images you add in Import appear here."
-                         : "Load your local Personal Stickers library.")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Theme.textSecondary)
-                    if !model.hasLoadedLibrary {
-                        QuietButton("Load Library", style: .secondary) {
-                            model.loadLibrary()
+                    if model.isLoadingLibrary {
+                        ButtonSpinner(color: Theme.textSecondary, size: 18)
+                        Text("Loading library…")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Theme.textSecondary)
+                    } else {
+                        Text(model.hasLoadedLibrary ? "No Personal Stickers" : "Personal Stickers")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text(model.hasLoadedLibrary
+                             ? "Images and text stickers you add appear here."
+                             : "Load your local Personal Stickers library.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Theme.textSecondary)
+                        if !model.hasLoadedLibrary {
+                            QuietButton("Load Library", style: .secondary) {
+                                model.loadLibrary()
+                            }
+                            .padding(.top, 4)
                         }
-                        .padding(.top, 4)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1200,79 +1326,98 @@ private struct ContentView: View {
                         spacing: 12
                     ) {
                         ForEach(model.records) { record in
-                            StickerTile(record: record) {
+                            StickerTile(
+                                record: record,
+                                isRemoving: model.removingStickerID == record.id,
+                                isDragging: draggingStickerID == record.id,
+                                actionsDisabled: model.isMutatingStore
+                            ) {
                                 model.removal = record
                             }
+                            .onDrag {
+                                guard !model.isMutatingStore else {
+                                    return NSItemProvider()
+                                }
+                                draggingStickerID = record.id
+                                return NSItemProvider(object: record.id.uuidString as NSString)
+                            }
+                            .onDrop(
+                                of: [.text],
+                                delegate: StickerReorderDropDelegate(
+                                    targetID: record.id,
+                                    records: $model.records,
+                                    draggingID: $draggingStickerID,
+                                    onReordered: { model.markOrderEdited() }
+                                )
+                            )
                         }
                     }
-                    .padding(20)
+                    .padding(24)
                 }
+                .onDrop(
+                    of: [.text],
+                    delegate: StickerGridFallbackDropDelegate(draggingID: $draggingStickerID)
+                )
             }
         }
-    }
-
-    // MARK: Status Footer
-
-    private var statusFooter: some View {
-        HStack(spacing: 10) {
-            if let busy = model.busyLabel {
-                ProgressView()
-                    .controlSize(.small)
-                    .scaleEffect(0.8)
-                Text(busy)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Theme.textSecondary)
-                Spacer()
-            } else if let notice = model.notice {
-                let iconName: String = switch notice.tone {
-                case .success: "checkmark.circle.fill"
-                case .warning: "exclamationmark.triangle.fill"
-                case .error: "xmark.circle.fill"
-                }
-                let iconColor: Color = switch notice.tone {
-                case .success: Theme.accent
-                case .warning: Theme.warning
-                case .error: Theme.destructive
-                }
-                Image(systemName: iconName)
-                    .font(.system(size: 13))
-                    .foregroundStyle(iconColor)
-                Text(notice.text)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer()
-                if notice.showLibraryLink && model.tab != .library {
-                    FooterLink("View Library") { model.selectTab(.library) }
-                }
-                if let backup = notice.backupURL {
-                    FooterLink("Show Backup") {
-                        NSWorkspace.shared.activateFileViewerSelecting([backup])
-                    }
-                }
-                Button {
-                    model.notice = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Theme.textTertiary)
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(.plain)
-                .help("Dismiss")
-            }
-        }
-        .padding(.horizontal, 20)
-        .frame(height: 40)
-        .background(Theme.bgSurface)
     }
 }
 
 // MARK: - Reusable Quiet Controls
 
+private struct StickerReorderDropDelegate: DropDelegate {
+    let targetID: UUID
+    @Binding var records: [StickerRecord]
+    @Binding var draggingID: UUID?
+    let onReordered: () -> Void
+
+    func dropEntered(info: DropInfo) {
+        guard let dragged = draggingID, dragged != targetID,
+              let fromIndex = records.firstIndex(where: { $0.id == dragged }),
+              let toIndex = records.firstIndex(where: { $0.id == targetID }) else {
+            return
+        }
+        withAnimation(.snappy(duration: 0.22)) {
+            records.move(
+                fromOffsets: IndexSet(integer: fromIndex),
+                toOffset: toIndex > fromIndex ? toIndex + 1 : toIndex
+            )
+        }
+        onReordered()
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingID = nil
+        return true
+    }
+}
+
+private struct StickerGridFallbackDropDelegate: DropDelegate {
+    @Binding var draggingID: UUID?
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingID = nil
+        return true
+    }
+
+    func dropExited(info: DropInfo) {
+        draggingID = nil
+    }
+}
+
 private struct StickerTile: View {
     let record: StickerRecord
+    let isRemoving: Bool
+    var isDragging: Bool = false
+    let actionsDisabled: Bool
     let onRemove: () -> Void
 
     @State private var isHovered = false
@@ -1285,22 +1430,25 @@ private struct StickerTile: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(isHovered ? Theme.bgElevated : Theme.bgSurface)
+                .fill(isHovered && !isDragging ? Theme.bgElevated : Theme.bgSurface)
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(isHovered ? Theme.borderHover : Theme.borderSubtle, lineWidth: 1)
+                .stroke(isDragging ? Theme.borderStrong : (isHovered ? Theme.borderHover : Theme.borderSubtle), lineWidth: 1)
 
             if let image = record.image {
                 Image(nsImage: image)
                     .resizable()
                     .scaledToFit()
                     .padding(14)
+                    .opacity(isRemoving ? 0.3 : (isDragging ? 0.32 : 1.0))
             } else {
                 Image(systemName: "photo")
                     .font(.system(size: 22, weight: .light))
                     .foregroundStyle(Theme.textTertiary)
             }
 
-            if isHovered {
+            if isRemoving {
+                ButtonSpinner(color: Theme.textPrimary, size: 18)
+            } else if isHovered && !isDragging && !actionsDisabled {
                 VStack {
                     HStack {
                         Spacer()
@@ -1343,6 +1491,154 @@ private struct StickerTile: View {
     }
 }
 
+private struct TransparencyCheckerboard: View {
+    let lightMode: Bool
+
+    var body: some View {
+        Canvas { context, size in
+            let tile: CGFloat = 12
+            let colorA: Color = lightMode
+                ? Color(nsColor: NSColor(calibratedRed: 0.83, green: 0.825, blue: 0.81, alpha: 1))
+                : Color(nsColor: NSColor(calibratedRed: 0.082, green: 0.082, blue: 0.078, alpha: 1))
+            let colorB: Color = lightMode
+                ? Color(nsColor: NSColor(calibratedRed: 0.76, green: 0.755, blue: 0.74, alpha: 1))
+                : Color(nsColor: NSColor(calibratedRed: 0.106, green: 0.106, blue: 0.100, alpha: 1))
+
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(colorA))
+
+            var path = Path()
+            let cols = Int(ceil(size.width / tile))
+            let rows = Int(ceil(size.height / tile))
+            for row in 0..<rows {
+                for col in 0..<cols where (row + col) % 2 == 1 {
+                    path.addRect(CGRect(x: CGFloat(col) * tile, y: CGFloat(row) * tile, width: tile, height: tile))
+                }
+            }
+            context.fill(path, with: .color(colorB))
+        }
+    }
+}
+
+private struct ColorSwatchButton: View {
+    let color: RGBAColor
+    let label: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(Color(nsColor: color.nsColor))
+                    .frame(width: 18, height: 18)
+                    .overlay(
+                        Circle()
+                            .stroke(Color.white.opacity(0.22), lineWidth: 1)
+                    )
+
+                if isSelected {
+                    Circle()
+                        .stroke(Theme.textPrimary, lineWidth: 1.5)
+                        .frame(width: 24, height: 24)
+                }
+            }
+            .frame(width: 24, height: 24)
+            .scaleEffect(hovered && !isSelected ? 1.08 : 1.0)
+            .animation(.easeOut(duration: 0.1), value: hovered)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help(label)
+        .accessibilityLabel(label)
+    }
+}
+
+private struct NoOutlineSwatchButton: View {
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(Theme.bgBase)
+                    .frame(width: 18, height: 18)
+                    .overlay(
+                        Circle()
+                            .stroke(Theme.borderHover, lineWidth: 1)
+                    )
+                    .overlay(
+                        Rectangle()
+                            .fill(Theme.destructive.opacity(0.85))
+                            .frame(width: 14, height: 1.5)
+                            .rotationEffect(.degrees(-45))
+                    )
+
+                if isSelected {
+                    Circle()
+                        .stroke(Theme.textPrimary, lineWidth: 1.5)
+                        .frame(width: 24, height: 24)
+                }
+            }
+            .frame(width: 24, height: 24)
+            .scaleEffect(hovered && !isSelected ? 1.08 : 1.0)
+            .animation(.easeOut(duration: 0.1), value: hovered)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help("No outline")
+        .accessibilityLabel("No outline")
+    }
+}
+
+private struct QuietSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let enabled: Bool
+
+    var body: some View {
+        GeometryReader { geo in
+            let knobSize: CGFloat = 12
+            let trackWidth = max(1, geo.size.width - knobSize)
+            let fraction = min(max((value - range.lowerBound) / (range.upperBound - range.lowerBound), 0), 1)
+            let knobX = CGFloat(fraction) * trackWidth
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Theme.bgBase)
+                    .frame(height: 4)
+                    .overlay(Capsule().stroke(Theme.borderSubtle, lineWidth: 1))
+
+                Capsule()
+                    .fill(enabled ? Theme.textSecondary : Theme.textTertiary)
+                    .frame(width: max(4, knobX + knobSize / 2), height: 4)
+
+                Circle()
+                    .fill(Theme.textPrimary)
+                    .frame(width: knobSize, height: knobSize)
+                    .overlay(Circle().stroke(Theme.bgBase.opacity(0.5), lineWidth: 1))
+                    .offset(x: knobX)
+            }
+            .frame(height: geo.size.height)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        guard enabled else { return }
+                        let clamped = min(max(drag.location.x - knobSize / 2, 0), trackWidth)
+                        let pct = Double(clamped / trackWidth)
+                        value = range.lowerBound + pct * (range.upperBound - range.lowerBound)
+                    }
+            )
+        }
+        .frame(height: 20)
+    }
+}
+
 private struct QuietButton: View {
     enum Style { case primary, secondary }
 
@@ -1351,6 +1647,7 @@ private struct QuietButton: View {
     let compact: Bool
     let action: () -> Void
 
+    @Environment(\.isEnabled) private var isEnabled
     @State private var hovered = false
 
     init(_ title: String, style: Style = .secondary, compact: Bool = false, action: @escaping () -> Void) {
@@ -1370,8 +1667,9 @@ private struct QuietButton: View {
                 .background(backgroundColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(style == .primary ? Color.clear : (hovered ? Theme.borderHover : Theme.borderSubtle), lineWidth: 1)
+                        .stroke(style == .primary ? Color.clear : (hovered && isEnabled ? Theme.borderHover : Theme.borderSubtle), lineWidth: 1)
                 )
+                .opacity(isEnabled ? 1.0 : 0.38)
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
@@ -1380,66 +1678,170 @@ private struct QuietButton: View {
     private var backgroundColor: Color {
         switch style {
         case .primary:
-            return hovered ? Color.white : Theme.textPrimary
+            return (hovered && isEnabled) ? Color.white : Theme.textPrimary
         case .secondary:
-            return hovered ? Theme.bgHover : Theme.bgElevated
+            return (hovered && isEnabled) ? Theme.bgHover : Theme.bgElevated
         }
+    }
+}
+
+private struct ButtonSpinner: View {
+    let color: Color
+    var size: CGFloat = 12.5
+
+    @State private var rotating = false
+
+    var body: some View {
+        Circle()
+            .trim(from: 0.08, to: 0.78)
+            .stroke(color, style: StrokeStyle(lineWidth: 1.75, lineCap: .round))
+            .frame(width: size, height: size)
+            .rotationEffect(.degrees(rotating ? 360 : 0))
+            .onAppear {
+                withAnimation(.linear(duration: 0.72).repeatForever(autoreverses: false)) {
+                    rotating = true
+                }
+            }
+    }
+}
+
+private struct ActionSaveButton: View {
+    let idleTitle: String
+    let addedTitle: String
+    let state: SaveButtonState
+    let isEnabled: Bool
+    var compact: Bool = false
+    let action: () -> Void
+
+    @State private var hovered = false
+
+    private var canClick: Bool {
+        isEnabled && !state.isLoading
+    }
+
+    var body: some View {
+        Button {
+            if canClick { action() }
+        } label: {
+            HStack(spacing: compact ? 6 : 7) {
+                switch state {
+                case .idle:
+                    Text(idleTitle)
+                case .loading(let label):
+                    ButtonSpinner(color: Theme.bgBase, size: compact ? 11 : 12)
+                    Text(label)
+                case .added:
+                    Image(systemName: "checkmark")
+                        .font(.system(size: compact ? 10.5 : 11.5, weight: .bold))
+                        .foregroundStyle(Theme.accent)
+                    Text(addedTitle)
+                }
+            }
+            .font(.system(size: compact ? 12 : 13, weight: .medium))
+            .foregroundStyle(Theme.bgBase)
+            .padding(.horizontal, compact ? 11 : 14)
+            .frame(height: compact ? 28 : 34)
+            .background(backgroundColor, in: RoundedRectangle(cornerRadius: compact ? 7 : 8, style: .continuous))
+            .opacity(buttonOpacity)
+            .animation(.easeOut(duration: 0.15), value: state)
+        }
+        .buttonStyle(.plain)
+        .disabled(!canClick)
+        .onHover { hovered = $0 }
+    }
+
+    private var backgroundColor: Color {
+        (hovered && canClick) ? Color.white : Theme.textPrimary
+    }
+
+    private var buttonOpacity: Double {
+        if state.isLoading { return 0.92 }
+        if state == .added { return 1.0 }
+        return isEnabled ? 1.0 : 0.38
+    }
+}
+
+private struct NavTabButton: View {
+    let title: String
+    let count: Int?
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var hovered = false
+
+    init(_ title: String, count: Int?, isSelected: Bool, action: @escaping () -> Void) {
+        self.title = title
+        self.count = count
+        self.isSelected = isSelected
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected || hovered ? Theme.textPrimary : Theme.textSecondary)
+                if let count {
+                    Text("\(count)")
+                        .font(.system(size: 11.5, weight: .regular).monospacedDigit())
+                        .foregroundStyle(isSelected ? Theme.textSecondary : Theme.textTertiary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 28)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isSelected ? Theme.bgElevated : (hovered ? Theme.bgElevated.opacity(0.5) : Color.clear))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.1), value: hovered)
     }
 }
 
 private struct IconToolbarButton: View {
     let systemName: String
     let help: String
+    var isSpinning: Bool = false
     let action: () -> Void
 
     @State private var hovered = false
+    @State private var spinAngle: Double = 0
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(hovered ? Theme.textPrimary : Theme.textSecondary)
+                .rotationEffect(.degrees(spinAngle))
                 .frame(width: 28, height: 28)
                 .background(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(hovered ? Theme.bgHover : Theme.bgElevated.opacity(0.001))
+                        .fill(hovered ? Theme.bgHover : Color.clear)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .stroke(hovered ? Theme.borderSubtle : Color.clear, lineWidth: 1)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
+        .onChange(of: isSpinning, initial: true) { _, spinning in
+            if spinning {
+                withAnimation(.linear(duration: 0.8).repeatForever(autoreverses: false)) {
+                    spinAngle = 360
+                }
+            } else {
+                withAnimation(.easeOut(duration: 0.15)) {
+                    spinAngle = 0
+                }
+            }
+        }
         .help(help)
         .accessibilityLabel(help)
-    }
-}
-
-private struct FooterLink: View {
-    let title: String
-    let action: () -> Void
-
-    @State private var hovered = false
-
-    init(_ title: String, action: @escaping () -> Void) {
-        self.title = title
-        self.action = action
-    }
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(hovered ? Theme.textPrimary : Theme.textSecondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(hovered ? Theme.bgHover : Color.clear)
-                )
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
     }
 }
