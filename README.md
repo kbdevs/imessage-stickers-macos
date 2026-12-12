@@ -67,8 +67,10 @@ Personal Stickers store. See [why it is needed](docs/architecture.md#permissions
 >
 > Tested on **macOS 27.0 (26A425)** with the `Stickers-25A1` model. Copied-store
 > tests cover image/text insertion, history, library ordering, deletion, and
-> SQLite integrity. **Delivery to another Apple device through iCloud is not
-> guaranteed and has not been independently verified.**
+> SQLite integrity. Cross-device delivery to iPhone through iCloud (`stickersd`'s
+> normal CloudKit export) has been manually verified on the tested setup, though
+> Apple's private sync behavior is not guaranteed across OS versions and is not
+> exercised by `./test.sh`.
 >
 > For live writes, the app terminates Messages and `stickersd`, saves, then asks
 > `stickersd` to restart and relaunches Messages if it was open. Save your

@@ -9,8 +9,9 @@ Mac whose data you are authorized to modify.
 - Save Messages drafts. The app terminates Messages before a live write.
 - Keep the automatic backup produced by the app.
 - Use the macOS version the code was tested on, or test a copied database first.
-- Understand that iCloud delivery to another device is **not guaranteed and has
-  not been independently verified**.
+- Understand that while cross-device iCloud sync to iPhone has been manually
+  verified on the tested macOS build, delivery depends on Apple's private
+  `stickersd` CloudKit export and is not guaranteed across future OS versions.
 
 ## What the app touches
 
