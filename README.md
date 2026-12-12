@@ -8,9 +8,9 @@ library. No subject extraction, white outline, or separate sticker-pack app.
 ## Use
 
 1. Build with `./build.sh`.
-2. Open `Sticker Import.app`.
-3. Drop an image, choose **Add to Personal Stickers**, and confirm the backup.
-4. Close Messages before importing. Reopen it afterward to request sync.
+2. Open `Sticker Import.app` and grant Full Disk Access when prompted (drag the app icon from the floating prompt into System Settings → Full Disk Access).
+3. Drop, paste (`⌘V`), or choose an image, then press **Add Sticker** (`↩`).
+4. Sticker Import automatically stops Messages and `stickersd`, creates a timestamped backup, writes the sticker, and restarts `stickersd` and Messages to trigger Apple's normal iCloud sync.
 
 The app uses the compiled Apple `Stickers.momd` model and Core Data. A save
 creates persistent-history entries for `stickersd`'s existing CloudKit export;
@@ -34,11 +34,12 @@ explicit confirmation, a new backup, and sync-history recording.
 
 ## Files
 
-- `App.swift` — SwiftUI import and library interface.
-- `StickerStore.swift` — shared image encoding and Core Data engine.
+- `App.swift` — SwiftUI import/library interface and floating Full Disk Access setup helper.
+- `StickerStore.swift` — shared image encoding, Core Data engine, and SIP-safe `stickersd`/Messages sync restart.
 - `main.swift` — command-line fallback and isolated-test entry point.
-- `build.sh` — compile and ad-hoc sign `Sticker Import.app`.
-- `test.sh` — synthetic image, copied store, insert/remove/history/integrity test.
+- `AppIcon.icns` — macOS app icon.
+- `build.sh` — deterministically compile and sign `Sticker Import.app` with a stable signing identity so macOS Full Disk Access permissions persist across rebuilds.
+- `test.sh` — synthetic image, copied store, insert/library-readback/remove/history/integrity test.
 
 The input's first frame becomes a proportional HEIC still (maximum 900 pixels)
 and PNG keyboard thumbnail (maximum 100 pixels). The original aspect ratio is

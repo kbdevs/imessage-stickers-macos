@@ -28,6 +28,10 @@ func runCLI() throws {
     let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
     let backupURL = testBackup ?? store.backupDirectory.appendingPathComponent("\(stamp)-\(UUID().uuidString).stickerdb")
     let shouldApply = apply || testing
+    var syncSession: SyncSession?
+    if apply && !testing {
+        syncSession = store.prepareForLiveWrite()
+    }
     if args.first == "--test-remove" || (args.first == "--remove" && !testing) {
         let uuidIndex = testing ? 1 : 2
         guard args.count > uuidIndex, let identifier = UUID(uuidString: args[uuidIndex]) else {
@@ -56,14 +60,20 @@ func runCLI() throws {
         }
         try store.backup(to: backupURL)
         let identifier = try store.add(representations)
+        if testing {
+            let records = try store.library()
+            guard records.contains(where: { $0.id == identifier && $0.image != nil }) else {
+                throw StickerError("Inserted sticker \(identifier.uuidString) missing from library() readback.")
+            }
+        }
         print("Backup: \(backupURL.path)")
         print("Sticker UUID: \(identifier.uuidString)")
     }
     if testing { return }
     guard apply else { return }
-    print("Restarting stickersd to request Apple's normal CloudKit export…")
-    try store.requestSync()
-    print("Local write complete. iCloud delivery is not verified by this command.")
+    print("Restarting stickersd and Messages to request Apple's CloudKit sync…")
+    _ = try store.requestSync(relaunchMessages: syncSession?.messagesWasRunning ?? false)
+    print("Local write complete. stickersd restarted to trigger normal iCloud export.")
     print("Keep the printed backup and UUID; remove with: sticker-import --remove UUID --apply")
 }
 
