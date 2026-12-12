@@ -1,0 +1,11 @@
+# Reproducible local build products
+Sticker Import.app/
+sticker-import
+.DS_Store
+
+# Never commit personal sticker-store copies or screenshots of the library
+*.stickerdb
+*.stickerdb-*
+test-run/
+Probe/
+app-window.png
